@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -124,11 +126,16 @@ struct P {
           uint32_t c1;
           if (!hex4(c1)) return false;
           if (c1 >= 0xD800 && c1 < 0xDC00 && e - p >= 6 && p[0] == '\\' && p[1] == 'u') {
+            const char* back = p;
             p += 2;
             uint32_t c2;
             if (!hex4(c2)) return false;
-            c1 = 0x10000 + ((c1 - 0xD800) << 10) + (c2 - 0xDC00);
+            if (c2 >= 0xDC00 && c2 < 0xE000) c1 = 0x10000 + ((c1 - 0xD800) << 10) + (c2 - 0xDC00);
+            else p = back;  // not a pair: the second escape stands for itself
           }
+          // Half a pair is not a character, and a NUL would end the string early for Windows: a path
+          // ending in ".txt\\u0000.png" would pass a ".png" check and then write the .txt.
+          if (c1 == 0 || (c1 >= 0xD800 && c1 < 0xE000)) c1 = 0xFFFD;
           utf8(out, c1);
           break;
         }
@@ -184,9 +191,11 @@ struct P {
     } else if (lit("null")) {
     } else {
       char* end = nullptr;
-      std::string tmp(p, std::min<size_t>(64, e - p));
+      size_t len = 0;  // digits only: strtod alone would also take "nan", "inf" and hex
+      while (len < 64 && p + len < e && p[len] && strchr("+-.0123456789eE", p[len])) len++;
+      std::string tmp(p, len);
       double v = strtod(tmp.c_str(), &end);
-      if (end == tmp.c_str()) { ok = false; return j; }
+      if (end == tmp.c_str() || !std::isfinite(v)) { ok = false; return j; }
       p += end - tmp.c_str();
       j = Json(v);
     }
@@ -232,7 +241,7 @@ inline void write(const Json& j, std::string& out) {
     case Json::Num: {
       if (!std::isfinite(j.n)) { out += "null"; break; }
       char b[32];
-      if (j.n == (double)(long long)j.n && std::fabs(j.n) < 1e15) snprintf(b, sizeof(b), "%lld", (long long)j.n);
+      if (std::fabs(j.n) < 1e15 && j.n == (double)(long long)j.n) snprintf(b, sizeof(b), "%lld", (long long)j.n);
       else snprintf(b, sizeof(b), "%.6g", j.n);
       out += b;
       break;

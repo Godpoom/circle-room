@@ -75,7 +75,7 @@ std::vector<std::string> listFontProjects() {
     if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.') continue;
     std::string name;
     if (readTextFile(projectsRoot() + "\\" + wideToUtf8(fd.cFileName) + "\\name.txt", name) && !name.empty())
-      out.push_back(name.substr(0, 64));
+      utf8Cut(name, 64), out.push_back(name);
   } while (FindNextFileW(f, &fd));
   FindClose(f);
   std::sort(out.begin(), out.end());
@@ -83,7 +83,8 @@ std::vector<std::string> listFontProjects() {
 }
 
 bool openFontProject(const std::string& name0, FontProject& p, std::string& err) {
-  std::string name = name0.substr(0, 64);
+  std::string name = name0;
+  utf8Cut(name, 64);
   while (!name.empty() && (name.back() == ' ')) name.pop_back();
   if (name.empty()) {
     err = "the font needs a name";

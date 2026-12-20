@@ -21,12 +21,12 @@ def _rebuild_tensor(storage, offset, size, stride, *args):
 
 class _Unpickler(pickle.Unpickler):
     def find_class(self, module, name):
-        if name == "_rebuild_tensor_v2":
+        if (module, name) == ("torch._utils", "_rebuild_tensor_v2"):
             return _rebuild_tensor
         if module == "collections" and name == "OrderedDict":
             import collections
             return collections.OrderedDict
-        if name.endswith("Storage"):
+        if module == "torch" and name == "FloatStorage":
             return name  # dtype marker
         raise pickle.UnpicklingError(f"unexpected class {module}.{name}")
 
@@ -43,7 +43,10 @@ def main(src, dst):
     for k, (_, st, off, size) in state.items():
         assert st.dtype == "FloatStorage", st.dtype
         raw = np.frombuffer(z.read(f"{root}/data/{st.key}"), dtype="<f4")
-        tensors[k] = raw[off: off + int(np.prod(size))].reshape(size)
+        n = int(np.prod(size))
+        if off < 0 or n <= 0 or off + n > raw.size:
+            raise ValueError(f"tensor {k} reaches outside its storage")
+        tensors[k] = raw[off: off + n].reshape(size)
         print(k, size)
     w = tensors["weight"].reshape(-1)
     b = tensors["bias"].reshape(-1)

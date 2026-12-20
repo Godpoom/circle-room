@@ -17,6 +17,7 @@ class History {
   void push(const EditParams& p, int label, const std::string& extra = std::string());
   bool canUndo() const { return idx_ > 0; }
   bool canRedo() const { return idx_ + 1 < (int)e_.size(); }
+  const EditParams& current() const;
   const EditParams& undo();
   const EditParams& redo();
   const EditParams& jump(int i);

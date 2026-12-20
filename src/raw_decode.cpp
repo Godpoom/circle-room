@@ -122,7 +122,7 @@ bool loadRawImage(const std::string& path, int maxDim, ImageData& out, std::stri
   img.p = lr->dcraw_make_mem_image(&rc);
   if (!img.p || rc != LIBRAW_SUCCESS || img.p->type != LIBRAW_IMAGE_BITMAP || img.p->colors != 3 || img.p->bits != 16 ||
       img.p->width == 0 || img.p->height == 0 ||
-      img.p->data_size < (unsigned)img.p->width * img.p->height * 3 * 2) {
+      img.p->data_size < (uint64_t)img.p->width * img.p->height * 3 * 2) {
     err = "cannot decode this RAW file";
     return false;
   }
@@ -196,7 +196,7 @@ bool loadRawPreview(const std::string& path, int minEdge, RawPreview& out, std::
   MemImage img;
   img.p = lr->dcraw_make_mem_image(&rc);
   if (!img.p || rc != LIBRAW_SUCCESS || img.p->type != LIBRAW_IMAGE_BITMAP || img.p->colors != 3 || img.p->bits != 8 ||
-      img.p->width == 0 || img.p->height == 0 || img.p->data_size < (unsigned)img.p->width * img.p->height * 3) {
+      img.p->width == 0 || img.p->height == 0 || img.p->data_size < (uint64_t)img.p->width * img.p->height * 3) {
     err = "cannot decode this RAW file";
     return false;
   }

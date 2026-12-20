@@ -117,11 +117,13 @@ void StyleLibrary::reload() {
 }
 
 bool StyleLibrary::save(const ai::StyleSet& s, std::string& err) {
-  std::string name = s.name;
-  for (char& ch : name)
-    if (strchr("\\/:*?\"<>|", ch)) ch = '_';
-  if (name.empty()) name = "style";
-  if (!s.save(ai::stylesDir() + "\\" + name + ".lrs")) {
+  // Saving under an existing name replaces that style; two names that only look alike once cleaned
+  // for the disk ("a:b" and "a?b") must not.
+  std::string stem = safeFileStem(s.name, "style"), file = ai::stylesDir() + "\\" + stem + ".lrs";
+  bool replace = false;
+  for (const ai::StyleSet& o : sets_) replace |= o.name == s.name;
+  if (!replace && fileExists(file)) file = freePath(ai::stylesDir(), stem, ".lrs");
+  if (file.empty() || !s.save(file)) {
     err = "cannot write style";
     return false;
   }
@@ -132,6 +134,7 @@ bool StyleLibrary::save(const ai::StyleSet& s, std::string& err) {
 }
 
 void StyleLibrary::startCreate(const std::string& name, const std::vector<std::string>& files) {
+  if (an_.running()) return;  // the name belongs to the style being made
   pendingName_ = name;
   an_.startFiles(files, false);
 }
@@ -209,7 +212,8 @@ void CullView::applySearch() {
   std::sort(s.rbegin(), s.rend());
   float top = s[0].first, thr = strict_ / 100.f * 2.5f;  // z-score cut-off
   std::vector<int> pos(photos_.size(), -1);
-  for (size_t i = 0; i < allRanked_.size(); i++) pos[allRanked_[i].idx] = (int)i;
+  for (size_t i = 0; i < allRanked_.size(); i++)
+    if (allRanked_[i].idx >= 0 && allRanked_[i].idx < (int)pos.size()) pos[allRanked_[i].idx] = (int)i;
   ranked_.clear();
   for (auto& x : s) {
     if ((x.first - mean) / sd < thr && !ranked_.empty()) break;
@@ -229,11 +233,15 @@ void CullView::clearThumbs() {
 }
 
 void CullView::setFolder(const std::string& f) {
-  if (f.empty() || an_.running()) return;
+  if (f.empty() || an_.running() || saving()) return;  // both work through the list of this folder's photos
   folder_ = f;
   excluded_.clear();
   photos_.clear();
+  groups_.clear();
   ranked_.clear();
+  qualityRanked_.clear();
+  allRanked_.clear();
+  searchMatches_ = 0;
   selected_ = -1;
   clearThumbs();
   an_.startFolder(f, false);
@@ -318,7 +326,13 @@ void CullView::pump(CullHost& h, StyleLibrary& lib) {
   if (batchActive_) {  // one photo per frame: decode small + GPU solve (~0.5 s)
     if (batchPos_ >= batchItems_.size()) {
       batchActive_ = false;
-      h.toast(std::string(tr(T_Styled)) + " " + std::to_string(batchItems_.size()) + " " + tr(T_PhotosUnit));
+      std::string msg = std::string(tr(T_Styled)) + " " + std::to_string(batchDone_) + " " + tr(T_PhotosUnit);
+      if (int bad = (int)batchItems_.size() - batchDone_) {
+        char b[256];
+        snprintf(b, sizeof(b), tr(T_SaveFailedN), bad);
+        msg += "  (" + std::string(b) + ")";
+      }
+      h.toast(msg);
     } else {
       const ai::PhotoInfo& p = photos_[batchItems_[batchPos_++]];
       Renderer* r = h.aiRenderer();
@@ -326,9 +340,15 @@ void CullView::pump(CullHost& h, StyleLibrary& lib) {
       std::string sc, err;
       if (readSidecar(p.path, sc)) deserializeParams(sc, base, true);
       ai::StyleResult res;
-      if (r && aiStyleSolveFile(*r, batchSet_, p.path, p.hasAi ? p.emb : nullptr, base, ai::SG_ALL, res, err)) {
-        EditParams out = ai::blendStyle(base, res.params, batchStrength_ / 100.f);
-        writeSidecar(p.path, serializeParams(out, true));
+      try {
+        if (r && aiStyleSolveFile(*r, batchSet_, p.path, p.hasAi ? p.emb : nullptr, base, ai::SG_ALL, res, err)) {
+          EditParams out = ai::blendStyle(base, res.params, batchStrength_ / 100.f);
+          if (writeSidecar(p.path, serializeParams(out, true) + sidecarStrokeLines(sc))) {
+            batchDone_++;
+            if (h.edited) h.edited(p.path);
+          }
+        }
+      } catch (const std::exception&) {  // out of memory: counted as failed
       }
     }
   }
@@ -388,16 +408,20 @@ void CullView::drawControls(CullHost& h, StyleLibrary& lib) {
   float s = h.scale;
   uiSectionReset();
   uiCardBegin("##cfolder", tr(T_ModeCull), false);
+  ImGui::BeginDisabled(saving());
   if (uiPrimaryButton(trId(T_ChooseFolder, "folder"))) setFolder(pickFolderDialog(h.hwnd, folder_));
+  ImGui::EndDisabled();
   tourSetItem(TR_CFOLDER);
   if (!folder_.empty()) uiHint(folder_.c_str());
   if (an_.running()) {
-    char buf[64];
+    char buf[256];
     snprintf(buf, sizeof(buf), "%s %d/%d", tr(T_Analyzing), an_.done(), an_.total());
     ImGui::ProgressBar(an_.progress(), ImVec2(-FLT_MIN, 0), buf);
     if (ImGui::Button(trId(T_Cancel, "cancelan"))) an_.cancel();
   } else if (!folder_.empty()) {
-    if (ImGui::Button(trId(T_Analyze, "rescan"))) setFolder(folder_);
+    ImGui::BeginDisabled(saving());
+    if (ImGui::Button(trId(T_Analyze, "rescan"))) setFolder(std::string(folder_));
+    ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::TextDisabled("%zu %s", photos_.size(), tr(T_PhotosUnit));
     ImGui::BeginDisabled(save_.active || batchActive_);
@@ -405,7 +429,7 @@ void CullView::drawControls(CullHost& h, StyleLibrary& lib) {
       clearThumbs();
       int n = ai::clearFolderCache(folder_);
       h.toast(std::string(tr(T_CacheCleared)) + " (" + std::to_string(n) + ")");
-      setFolder(folder_);  // analyse again from scratch
+      setFolder(std::string(folder_));  // analyse again from scratch
     }
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", tr(T_ClearCacheTip));
@@ -519,6 +543,7 @@ void CullView::drawControls(CullHost& h, StyleLibrary& lib) {
       batchItems_.clear();
       for (int i = 0; i < shown; i++) batchItems_.push_back(ranked_[i].idx);
       batchPos_ = 0;
+      batchDone_ = 0;
       batchActive_ = !batchSet_.refs.empty();
     }
   }
@@ -568,7 +593,12 @@ std::vector<int> CullView::picks() const {
 // "name.jpg" -> "name (2).jpg" ... until the name is free: saving never overwrites anything.
 std::string freePath(const std::string& dir, const std::string& stem, const std::string& ext) {
   std::string p = dir + "\\" + stem + ext;
-  for (int k = 2; fileExists(p) && k < 10000; k++) p = dir + "\\" + stem + " (" + std::to_string(k) + ")" + ext;
+  // A sidecar left by a deleted photo counts too: the new photo would take over its edit.
+  auto taken = [](const std::string& q) { return fileExists(q) || isDirectory(q) || fileExists(sidecarPath(q)); };
+  for (int k = 2; taken(p); k++) {
+    if (k > 100000) return "";
+    p = dir + "\\" + stem + " (" + std::to_string(k) + ")" + ext;
+  }
   return p;
 }
 
@@ -579,8 +609,8 @@ static std::string extOf(const std::string& name) {
 
 // Full-size render of an edited photo, the same way the editor exports it: AI region masks,
 // highlight recovery, magic-eraser patches and photo layers included.
-bool renderEdited(Renderer& R, const std::string& path, const EditParams& p, const std::string& sc,
-                         ImageData& img, std::vector<uint8_t>& rgb, int& w, int& h, std::string& err) {
+static bool renderEditedImpl(Renderer& R, const std::string& path, const EditParams& p, const std::string& sc, ImageData& img,
+                             std::vector<uint8_t>& rgb, int& w, int& h, std::string& err) {
   if (!R.upload(img, err)) return false;
   R.clearMask();
   R.clearRecover();
@@ -622,9 +652,29 @@ bool renderEdited(Renderer& R, const std::string& path, const EditParams& p, con
   return true;
 }
 
+bool renderEdited(Renderer& R, const std::string& path, const EditParams& p, const std::string& sc, ImageData& img,
+                  std::vector<uint8_t>& rgb, int& w, int& h, std::string& err) {
+  try {
+    return renderEditedImpl(R, path, p, sc, img, rgb, w, h, err);
+  } catch (const std::exception&) {  // one photo too big for the memory must not end a batch, or the app
+    err = "out of memory";
+    R.dropAllLayers();
+    R.truncateHeal(0);
+    R.clearMask();
+    R.clearRecover();
+    std::vector<uint8_t>().swap(rgb);
+    return false;
+  }
+}
+
 void CullView::startSave(CullHost& h, const std::string& dst) {
   if (dst.empty() || save_.active) return;
-  if (dst == folder_) {
+  auto norm = [](std::string p) {  // Windows paths ignore case and slash direction
+    for (char& c : p) c = c == '/' ? '\\' : (char)tolower((unsigned char)c);
+    while (p.size() > 3 && p.back() == '\\') p.pop_back();
+    return p;
+  };
+  if (norm(dst) == norm(folder_)) {
     h.toast(tr(T_SaveSameFolder));
     return;
   }
@@ -646,7 +696,7 @@ void CullView::pumpSave(CullHost& h) {
       J.active = false;
       std::string msg = std::string(tr(T_SavedPicks)) + " " + std::to_string(J.done) + " " + tr(T_PhotosUnit) + " : " + J.dst;
       if (J.failed) {
-        char b[96];
+        char b[256];
         snprintf(b, sizeof(b), tr(T_SaveFailedN), J.failed);
         msg += "  (" + std::string(b) + ")";
       }
@@ -725,19 +775,19 @@ void CullView::drawSaveBar(CullHost& h) {
   if (ranked_.empty()) return;
   std::vector<int> pk = picks();
   if (save_.active) {
-    char b[64];
+    char b[256];
     snprintf(b, sizeof(b), tr(T_SavingPicks), (int)save_.pos + 1, (int)save_.items.size());
     ImGui::ProgressBar(save_.items.empty() ? 1.f : (float)save_.pos / save_.items.size(), ImVec2(320 * s, 0), b);
     ImGui::SameLine();
     if (ImGui::Button(trId(T_Cancel, "cancelsave"))) save_.items.resize(save_.pos + (save_.stage ? 1 : 0));
     return;
   }
-  char label[96];
+  char label[256];
   snprintf(label, sizeof(label), tr(T_SavePicks), (int)pk.size());
   ImGui::BeginDisabled(pk.empty() || batchActive_);
   if (uiPrimaryButton((std::string(label) + "###savepicks").c_str(), ImVec2(0, 0))) openSave_ = true;
   ImGui::SameLine();
-  char autoLabel[96];
+  char autoLabel[256];
   snprintf(autoLabel, sizeof(autoLabel), tr(T_BatchPicks), (int)pk.size());
   if (ImGui::Button((std::string(autoLabel) + "###autopicks").c_str()) && h.autoEdit) {
     std::vector<std::string> paths;
@@ -751,7 +801,7 @@ void CullView::drawSaveBar(CullHost& h) {
   if (excluded_.empty()) {
     ImGui::TextUnformatted(tr(T_SavePicksHint));
   } else {
-    char b[96];
+    char b[512];
     snprintf(b, sizeof(b), "%d %s  \xc2\xb7  %s", (int)excluded_.size(), tr(T_LeftOut), tr(T_SavePicksHint));
     ImGui::TextUnformatted(b);
   }
@@ -763,7 +813,7 @@ void CullView::drawSaveBar(CullHost& h) {
   }
   ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
   if (ImGui::BeginPopupModal(trId(T_SaveTitle, "savepicksdlg"), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-    char b[128];
+    char b[512];
     snprintf(b, sizeof(b), tr(T_SaveBody), (int)pk.size());
     ImGui::TextUnformatted(b);
     ImGui::Dummy(ImVec2(0, 6 * s));
@@ -923,6 +973,7 @@ void CullView::drawDetail(CullHost& h) {
     // narrowed it, the photo shrank and fitted, the scrollbar went away, and it looped every frame.
     float maxH = ImGui::GetWindowHeight() * 0.48f;
     float iw = w, ih = w * th / tw;
+    if (th <= 0 || tw <= 0) tw = th = 1;
     if (ih > maxH) ih = maxH, iw = ih * tw / th;
     ImVec2 q = ImGui::GetCursorScreenPos();
     q.x += std::floor((w - iw) * 0.5f);
@@ -1058,7 +1109,7 @@ void CullView::draw(CullHost& h, StyleLibrary& lib) {
   ImGui::PopStyleVar(2);
   // Keyboard: arrows move the selection, Enter opens it
   ImGuiIO& io = ImGui::GetIO();
-  if (!io.WantTextInput && !ranked_.empty()) {
+  if (!io.WantTextInput && !ranked_.empty() && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
     int n = shownCount();
     if (ImGui::IsKeyPressed(ImGuiKey_RightArrow)) selected_ = std::min(n - 1, selected_ + 1);
     if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) selected_ = std::max(0, selected_ - 1);

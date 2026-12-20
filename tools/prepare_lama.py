@@ -15,14 +15,15 @@ import onnxruntime as ort
 
 
 def main(src, dst):
-    fixed = os.path.join(tempfile.gettempdir(), "lama_fixed.onnx")
-    subprocess.check_call([sys.executable, "-m", "onnxruntime.tools.make_dynamic_shape_fixed",
-                           "--dim_param", "batch", "--dim_value", "1", src, fixed])
-    so = ort.SessionOptions()
-    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
-    so.optimized_model_filepath = dst
-    ort.InferenceSession(fixed, so, providers=["CPUExecutionProvider"])
-    os.remove(fixed)
+    with tempfile.TemporaryDirectory() as tmp:  # private to this run, removed even when a step fails
+        fixed = os.path.join(tmp, "lama_fixed.onnx")
+        subprocess.check_call([sys.executable, "-m", "onnxruntime.tools.make_dynamic_shape_fixed",
+                               "--dim_param", "batch", "--dim_value", "1", src, fixed])
+        so = ort.SessionOptions()
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
+        so.optimized_model_filepath = dst
+        session = ort.InferenceSession(fixed, so, providers=["CPUExecutionProvider"])
+        del session  # Windows cannot delete the file while it is open
     print("wrote", dst)
 
 

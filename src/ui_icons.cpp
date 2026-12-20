@@ -23,12 +23,12 @@ void drawIcon(ImDrawList* dl, int icon, ImVec2 c, float size, ImU32 col) {
   switch (icon) {
     case IC_AI: {  // two sparkles
       auto star = [&](ImVec2 o, float k) {
-        ImVec2 pts[8];
-        for (int i = 0; i < 8; i++) {
-          float a = i * kPi / 4 - kPi / 2, d = (i & 1) ? 0.26f * k : k;
-          pts[i] = ImVec2(o.x + std::cos(a) * d * r, o.y + std::sin(a) * d * r);
+        auto at = [&](float a, float d) { return ImVec2(o.x + std::cos(a) * d * r, o.y + std::sin(a) * d * r); };
+        for (int i = 0; i < 4; i++) {  // four convex kites: the star itself is concave
+          float a = i * kPi / 2 - kPi / 2;
+          ImVec2 q[4] = {o, at(a - kPi / 4, 0.26f * k), at(a, k), at(a + kPi / 4, 0.26f * k)};
+          dl->AddConvexPolyFilled(q, 4, col);
         }
-        dl->AddConvexPolyFilled(pts, 8, col);
       };
       star(P(c, r, -0.18f, 0.12f), 0.78f);
       star(P(c, r, 0.55f, -0.52f), 0.36f);
@@ -271,7 +271,7 @@ bool iconButton(const char* id, int icon, bool selected, const char* tip, float 
   else if (hov && !dis) dl->AddRectFilled(p0, p1, pal::kHover, size * 0.25f);
   ImU32 col = dis ? pal::kFaint : (selected ? pal::kAccent : (hov ? pal::kText : pal::kMuted));
   drawIcon(dl, icon, ImVec2((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f), size * 0.5f, col);
-  if (tip && hov && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled))
+  if (tip && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled))
     ImGui::SetTooltip("%s", tip);
   return pressed;
 }

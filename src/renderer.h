@@ -51,7 +51,7 @@ class Renderer {
   void setMask(const uint8_t* rgba, int w, int h);
   void clearMask();
   bool hasMask() const { return maskTex_ != 0; }
-  void setMaskShow(int channel) { maskShow_ = channel; }  // -1 = off, 4 = recovery
+  void setMaskShow(int channel) { maskShow_ = channel >= 0 && channel <= 4 ? channel : -1; }  // -1 = off, 4 = recovery
   // AI highlight-recovery overlay: sRGB colour + alpha, EXIF-oriented image space.
   void setRecover(const uint8_t* rgba, int w, int h);
   void clearRecover();

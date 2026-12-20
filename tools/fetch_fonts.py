@@ -10,7 +10,9 @@ import re
 import sys
 import urllib.request
 
-RAW = "https://raw.githubusercontent.com/google/fonts/main/"
+# One fixed commit: everybody gets the same files, and a later change there cannot slip into a release.
+COMMIT = "ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9"
+RAW = f"https://raw.githubusercontent.com/google/fonts/{COMMIT}/"
 
 THAI = ["Sarabun", "Prompt", "Kanit", "Mitr", "Chakra Petch", "Bai Jamjuree", "K2D", "KoHo", "Kodchasan", "Krub",
         "Mali", "Niramit", "Fahkwang", "Charm", "Charmonman", "Srisakdi", "Thasadith", "Taviraj", "Trirong", "Pridi",

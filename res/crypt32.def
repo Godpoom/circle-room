@@ -1,0 +1,5 @@
+; Delay-loaded, see CMakeLists.txt. A newly used function must be added here.
+LIBRARY CRYPT32.dll
+EXPORTS
+  CryptProtectData
+  CryptUnprotectData

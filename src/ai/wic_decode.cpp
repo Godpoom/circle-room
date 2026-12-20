@@ -80,9 +80,10 @@ static int64_t readShotTime(IWICMetadataQueryReader* qr) {
     PropVariantInit(&v);
     if (SUCCEEDED(qr->GetMetadataByName(k, &v))) {
       int Y = 0, M = 0, D = 0, h = 0, m = 0, s = 0;
-      bool ok = v.vt == VT_LPSTR && sscanf(v.pszVal, "%d:%d:%d %d:%d:%d", &Y, &M, &D, &h, &m, &s) == 6;
+      bool ok = v.vt == VT_LPSTR && v.pszVal && sscanf(v.pszVal, "%d:%d:%d %d:%d:%d", &Y, &M, &D, &h, &m, &s) == 6;
       PropVariantClear(&v);
-      if (ok && Y > 1900) {
+      auto in = [](int x, int lo, int hi) { return x >= lo && x <= hi; };
+      if (ok && in(Y, 1901, 9999) && in(M, 1, 12) && in(D, 1, 31) && in(h, 0, 23) && in(m, 0, 59) && in(s, 0, 60)) {
         // Days from civil (Howard Hinnant); only differences matter.
         Y -= M <= 2;
         int64_t era = Y / 400, yoe = Y - era * 400, doy = (153 * (M + (M > 2 ? -3 : 9)) + 2) / 5 + D - 1;
@@ -238,9 +239,10 @@ bool decodeScaled(const std::string& path, int maxDim, SmallImage& out, DecodeIn
 }
 
 void resample(const SmallImage& in, float x0, float y0, float x1, float y1, int outW, int outH, SmallImage& out) {
-  out.w = outW;
-  out.h = outH;
+  out.w = outW = std::max(1, outW);
+  out.h = outH = std::max(1, outH);
   out.rgb.assign((size_t)outW * outH * 3, 0);
+  if (in.w <= 0 || in.h <= 0 || in.rgb.size() < (size_t)in.w * in.h * 3) return;
   float sx = (x1 - x0) / outW, sy = (y1 - y0) / outH;
   bool area = sx > 1.f || sy > 1.f;
   for (int y = 0; y < outH; y++) {

@@ -56,6 +56,9 @@ void* glfwGetWin32Window(GLFWwindow* window);
 
 using Clock = std::chrono::steady_clock;
 
+// std::clamp is undefined when lo > hi, which rounding and tiny windows do produce: lo wins here.
+static float clampf(float v, float lo, float hi) { return std::max(lo, std::min(v, hi)); }
+
 // ---------------------------------------------------------------- settings
 struct Settings {
   int lang = 0;
@@ -109,7 +112,8 @@ static void saveSettings(const Settings& s) {
            s.textPct);
   std::string upd = "updAuto=" + std::to_string(s.updAuto ? 1 : 0) + "\nupdLast=" + std::to_string(s.updLast) +
                     "\nupdSkip=" + s.updSkip + "\n";
-  writeTextFile(settingsPath(), std::string(buf) + upd + "lastDir=" + s.lastDir + "\n");
+  std::string last = s.lastDir.substr(0, s.lastDir.find_first_of("\r\n"));  // one line per setting
+  writeTextFile(settingsPath(), std::string(buf) + upd + "lastDir=" + last + "\n");
 }
 
 // ---------------------------------------------------------------- app state
@@ -192,6 +196,10 @@ struct App {
   ExportJob exp;
   std::string toast;
   Clock::time_point toastUntil;
+  std::string openNext;       // asked for while another photo was loading or being exported
+  std::string composeFor;     // a new canvas: opens with the draw tool ready
+  std::string agentSidecar;   // an agent's edit that arrived while the mouse was busy
+  bool agentPending = false, restartAfter = false, sidecarFailed = false;
   bool openExport = false, openSavePreset = false;
   char presetName[64] = {};
   std::vector<std::string> drops;
@@ -252,7 +260,7 @@ struct App {
   TextSpec textEdit;
   int textEditId = -1;
   std::string textEditPath;
-  char textBuf[4096] = {};
+  char textBuf[kMaxTextChars * 3 + 1] = {};
   float textAspect = 0.f;
   bool textFocus = false;
   char fontFilter[64] = {};
@@ -268,7 +276,7 @@ struct App {
   float drawStroke[4] = {0.886f, 0.322f, 0.212f, 1.f}, drawFill[4] = {0.92f, 0.9f, 0.85f, 1.f};
   bool drawFillOn = false;
   std::vector<float> drawPts;  // oriented 0..1 while drawing
-  bool openNewCanvas = false, pendingCompose = false;
+  bool openNewCanvas = false;
   int canvasW = 1920, canvasH = 1080;
   float canvasBg[3] = {1.f, 1.f, 1.f};
   // Make your font
@@ -279,7 +287,9 @@ struct App {
   float fmBrush = 14.f;
   bool fmErase = false, fmTexDirty = true;
   unsigned fmTex = 0;
-  std::vector<uint8_t> fmUndo;
+  std::vector<uint8_t> fmUndo;  // the letter before the last change (may be empty), if fmHasUndo
+  bool fmHasUndo = false;
+  std::vector<std::string> fmProjects;
   ImVec2 fmLast;
   std::string fmLastTtf;
   // AI generate through OpenRouter (the user's own key)
@@ -355,6 +365,9 @@ static void loadPresets(App& a) {
   std::vector<std::string> files = listFiles(presetsDir(), kLookExt), old = listFiles(presetsDir(), kLegacyLookExt);
   files.insert(files.end(), old.begin(), old.end());
   for (const std::string& f : files) {
+    unsigned long long size = 0;
+    long long mtime = 0;
+    if (!fileInfo(f, size, mtime) || size > kMaxSidecarBytes) continue;
     Preset p;
     p.nameEn = fileStem(f);
     p.builtin = false;
@@ -373,11 +386,26 @@ static void frameOf(App& a, const EditParams& p, int& w, int& h) {
   frameDims(p, a.R.srcW(), a.R.srcH(), a.R.orientation(), w, h);
 }
 
+static std::string sidecarText(App& a) {
+  return isDefault(a.params) ? std::string()
+                             : serializeParams(a.params, true) + a.layers.serializeStrokes(a.params) + a.heal.serialize(a.params);
+}
+
 static void saveSidecar(App& a) {
   if (!a.hasImage) return;
-  writeSidecar(a.path, isDefault(a.params) ? std::string()
-                                           : serializeParams(a.params, true) + a.layers.serializeStrokes(a.params) +
-                                                 a.heal.serialize(a.params));
+  bool ok = writeSidecar(a.path, sidecarText(a));
+  if (!ok && !a.sidecarFailed) showToast(a, tr(T_SidecarFail));  // once per photo, not on every slider
+  a.sidecarFailed = !ok;
+}
+
+// Records what a.er says changed. buildUI does this for the frame; changes made outside it (dropped
+// photos, finished AI jobs) call it themselves, because buildUI starts with a clean a.er.
+static void commitEdit(App& a) {
+  if (a.er.commit >= 0 && a.hasImage) {
+    a.hist.push(a.params, a.er.commit, a.er.extra);
+    saveSidecar(a);
+  }
+  a.er = EditResult();
 }
 
 static void paramsReplaced(App& a) {
@@ -386,7 +414,11 @@ static void paramsReplaced(App& a) {
 }
 
 static void openImage(App& a, const std::string& path) {
-  if (a.load.active || path.empty()) return;
+  if (path.empty()) return;
+  if (a.load.active || a.exp.stage == 1) {  // the export still reads this photo from the GPU
+    a.openNext = path;
+    return;
+  }
   a.load.active = true;
   a.load.done = false;
   a.load.path = path;
@@ -440,6 +472,9 @@ static void finishLoad(App& a) {
   a.heal.parse(sc);
   a.selLayer = -1;
   a.layerDrag = 0;
+  a.cropHandle = -1;
+  a.agentPending = a.sidecarFailed = false;
+  a.drawPts.clear();
   a.params = p;
   a.hist.reset(p, T_Import);
   storeCropUser(a);
@@ -458,12 +493,10 @@ static void finishLoad(App& a) {
       startRecover(a);
     }
   }
-  a.autoValid = false;
+  a.autoValid = a.styleValid = false;  // the strength sliders belong to the previous photo's result
   if (anyLayer(a.params) || a.localPanelOpen) startSegmentation(a);
-  if (a.pendingCompose) {
-    a.pendingCompose = false;
-    openComposeDraw(a);
-  }
+  if (a.path == a.composeFor) openComposeDraw(a);
+  a.composeFor.clear();
   std::string title = "Circle Room - " + fileName(a.path);
   glfwSetWindowTitle(a.win, title.c_str());
 }
@@ -484,11 +517,18 @@ static void outputDims(App& a, int& w, int& h) {
 
 static void startExport(App& a, const std::string& out) {
   ExportJob& e = a.exp;
+  if (e.stage != 0 || !a.hasImage || a.load.active) return;
   outputDims(a, e.w, e.h);
   e.png = a.S.expPng != 0;
   e.quality = a.S.expQuality;
   e.path = out;
-  e.rgb.assign((size_t)e.w * e.h * 3, 0);
+  e.err.clear();
+  try {
+    e.rgb.assign((size_t)e.w * e.h * 3, 0);
+  } catch (const std::exception&) {
+    showToast(a, std::string(tr(T_ExportFailed)) + ": out of memory");
+    return;
+  }
   e.done = false;
   a.R.exportBegin(a.params, e.w, e.h);
   e.stage = 1;
@@ -550,6 +590,30 @@ static Renderer* aiRenderer(App& a) {
   return a.aiR;
 }
 
+static bool samePhoto(const std::string& x, const std::string& y) {
+  if (x.size() != y.size()) return false;
+  for (size_t i = 0; i < x.size(); i++) {
+    char p = x[i] == '/' ? '\\' : (char)tolower((unsigned char)x[i]);
+    char q = y[i] == '/' ? '\\' : (char)tolower((unsigned char)y[i]);
+    if (p != q) return false;
+  }
+  return true;
+}
+
+// A batch edited the open photo: show the new edit, as one undoable step. Without this the editor
+// would write its own, older edit back over it.
+static void sidecarChanged(App& a, const std::string& path, int label) {
+  if (!a.hasImage || !samePhoto(path, a.path)) return;
+  std::string sc;
+  EditParams p;
+  if (readSidecar(path, sc)) deserializeParams(sc, p, true);
+  a.params = p;
+  a.hist.push(p, label);
+  storeCropUser(a);
+  a.autoValid = a.styleValid = false;
+  a.keyValid = false;
+}
+
 static CullHost cullHost(App& a) {
   CullHost h;
   h.hwnd = glfwGetWin32Window(a.win);
@@ -561,6 +625,7 @@ static CullHost cullHost(App& a) {
   h.toast = [&a](const std::string& m) { showToast(a, m); };
   h.aiRenderer = [&a]() { return aiRenderer(a); };
   h.autoEdit = [&a](std::vector<std::string> paths) { a.batch.open(std::move(paths)); };
+  h.edited = [&a](const std::string& path) { sidecarChanged(a, path, T_AiStyle); };
   return h;
 }
 
@@ -571,37 +636,12 @@ static BatchHost batchHost(App& a) {
   h.lastDir = a.S.lastDir;
   h.renderer = [&a]() { return aiRenderer(a); };
   h.toast = [&a](const std::string& m) { showToast(a, m); };
-  // The open photo was auto edited: show the new edit, as one undoable step.
-  h.edited = [&a](const std::string& path) {
-    if (!a.hasImage || path != a.path) return;
-    std::string sc;
-    EditParams p;
-    if (readSidecar(path, sc)) deserializeParams(sc, p, true);
-    a.params = p;
-    a.hist.push(p, T_AutoEdit);
-    a.keyValid = false;
-  };
+  h.edited = [&a](const std::string& path) { sidecarChanged(a, path, T_AutoEdit); };
   return h;
 }
 
-static bool samePhoto(const std::string& x, const std::string& y) {
-  if (x.size() != y.size()) return false;
-  for (size_t i = 0; i < x.size(); i++) {
-    char p = x[i] == '/' ? '\\' : (char)tolower((unsigned char)x[i]);
-    char q = y[i] == '/' ? '\\' : (char)tolower((unsigned char)y[i]);
-    if (p != q) return false;
-  }
-  return true;
-}
-
 // An AI agent rewrote the open photo's .pedit: show its edit now, as one undoable step.
-static void reloadFromAgent(App& a) {
-  std::string sc;
-  if (!readSidecar(a.path, sc)) sc.clear();
-  std::string mine = isDefault(a.params) ? std::string()
-                                         : serializeParams(a.params, true) + a.layers.serializeStrokes(a.params) +
-                                               a.heal.serialize(a.params);
-  if (sc == mine) return;
+static void applyAgentEdit(App& a, const std::string& sc) {
   EditParams p;
   if (!sc.empty()) deserializeParams(sc, p, true);
   a.layers.clear(a.R);
@@ -610,6 +650,7 @@ static void reloadFromAgent(App& a) {
   a.heal.parse(sc);
   if (a.selLayer >= 0 && !p.img[a.selLayer].enabled) a.selLayer = -1;
   a.layerDrag = 0;
+  a.autoValid = a.styleValid = false;
   a.params = p;
   a.hist.push(p, T_AgentEdit, a.agentWho);
   storeCropUser(a);
@@ -628,6 +669,34 @@ static void reloadFromAgent(App& a) {
   a.agentFlash = glfwGetTime() + 1.6;
 }
 
+// While the user drags something (or the export reads the layers) the agent's edit is kept aside:
+// taken now, it would pull the photo from under the mouse, and the user's own commit would then
+// overwrite the agent's file.
+static bool agentMustWait(App& a) {
+  return a.exp.stage == 1 || a.load.active || a.layerDrag != 0 || a.cropHandle >= 0 || ImGui::IsAnyItemActive();
+}
+
+static void reloadFromAgent(App& a) {
+  std::string sc;
+  if (!readSidecar(a.path, sc)) sc.clear();
+  if (sc == sidecarText(a)) return;
+  if (agentMustWait(a)) {
+    a.agentSidecar = sc;
+    a.agentPending = true;
+    return;
+  }
+  a.agentPending = false;
+  applyAgentEdit(a, sc);
+}
+
+static void pollAgentEdit(App& a) {
+  if (!a.agentPending || agentMustWait(a)) return;
+  a.agentPending = false;
+  if (!a.hasImage) return;
+  applyAgentEdit(a, a.agentSidecar);
+  saveSidecar(a);  // the user's own change was written over it meanwhile; that one is an undo step back
+}
+
 // Tool calls an agent finished: follow it to the photo it works on, or show the new edit.
 static void agentFinished(App& a, const std::vector<AgentEvent>& fin) {
   a.agentWho = a.agent.clientName();
@@ -637,7 +706,7 @@ static void agentFinished(App& a, const std::vector<AgentEvent>& fin) {
       const AgentEvent& e = *it;
       if (!e.ok || e.photo.empty() || (e.tool != "open_photo" && e.changes.empty())) continue;
       if (a.hasImage && samePhoto(e.photo, a.path)) break;
-      if (!isDirectory(e.photo) && fileExists(e.photo)) {
+      if (!networkOrDevicePath(e.photo) && !isDirectory(e.photo) && fileExists(e.photo)) {
         openImage(a, e.photo);  // its .pedit (with the agent's edit) loads with it
         a.agentFlash = glfwGetTime() + 2.5;
         return;
@@ -685,6 +754,7 @@ static bool currentEmbedding(App& a, float* emb) {
 static void applyAiStyle(App& a) {
   const auto& sets = a.styles.sets();
   if (sets.empty() || !a.hasImage) return;
+  a.styles.selected = std::clamp(a.styles.selected, 0, (int)sets.size() - 1);
   Renderer* r = aiRenderer(a);
   if (!r) return;
   float emb[ai::kEmbDim];
@@ -712,11 +782,14 @@ static void drawAiStylePanel(App& a) {
   } else {
     int& sel = a.styles.selected;
     sel = std::clamp(sel, 0, (int)sets.size() - 1);
-    char label[96];
-    snprintf(label, sizeof(label), "%s (%zu)", sets[sel].name.c_str(), sets[sel].refs.size());
-    if (ImGui::BeginCombo("##style", label)) {
+    std::string label = sets[sel].name + " (" + std::to_string(sets[sel].refs.size()) + ")";
+    if (ImGui::BeginCombo("##style", label.c_str())) {
       for (int i = 0; i < (int)sets.size(); i++)
+      {
+        ImGui::PushID(i);
         if (ImGui::Selectable(sets[i].name.c_str(), i == sel)) sel = i, a.styleValid = false;
+        ImGui::PopID();
+      }
       ImGui::EndCombo();
     }
   }
@@ -793,7 +866,10 @@ static void startSegmentation(App& a) {
 static void finishSegmentation(App& a) {
   a.segJob.th.join();
   a.segJob.active = false;
-  if (a.segJob.path != a.path) return;  // another photo was opened meanwhile
+  if (a.segJob.path != a.path) {  // another photo was opened meanwhile: it is that one's turn now
+    if (anyLayer(a.params) || a.localPanelOpen) startSegmentation(a);
+    return;
+  }
   a.segPath = a.path;  // do not retry automatically after a failure
   if (!a.segJob.ok) {
     showToast(a, std::string(tr(T_AiUnavailable)) + ": " + a.segJob.err);
@@ -1015,9 +1091,9 @@ static bool layerMaps(App& a, const Geometry& g, const ImageLayer& l, M3& layerT
 
 // Visible at layer uv (u, v)? Uses the cut-out / brush mask, so clicks pass through empty parts.
 static bool layerHit(App& a, const ImageLayer& l, float u, float v) {
-  if (u < 0 || v < 0 || u > 1 || v > 1) return false;
+  if (!(u >= 0 && v >= 0 && u <= 1 && v <= 1)) return false;  // also false for NaN
   LayerAsset* A = a.layers.asset(l.id);
-  if (!A || !A->maskOn || A->mw <= 0) return true;
+  if (!A || !A->maskOn || A->mw <= 0 || A->mh <= 0 || A->alpha.size() < (size_t)A->mw * A->mh) return true;
   int x = std::min(A->mw - 1, (int)(u * A->mw)), y = std::min(A->mh - 1, (int)(v * A->mh));
   return A->alpha[(size_t)y * A->mw + x] > 0.15f;
 }
@@ -1177,11 +1253,15 @@ static void layerCanvas(App& a, const Geometry& g, ImVec2 tl, float dW, float dH
         }
       }
       if (a.layerDrag == 5 && !active) {
-        a.heal.add(p, a.R, std::move(a.healPend));
-        a.healPend = HealStroke();
         a.layerDrag = 0;
-        a.er.changed = true;
-        a.er.commit = T_ToolMagic;
+        if (strokeCost(a.healPend.pts, a.healPend.radius, 0.3f) > kMaxStrokeCost) {
+          showToast(a, tr(T_StrokeTooBig));
+        } else {
+          a.heal.add(p, a.R, std::move(a.healPend));
+          a.er.changed = true;
+          a.er.commit = T_ToolMagic;
+        }
+        a.healPend = HealStroke();
       }
     }
   }
@@ -1327,6 +1407,12 @@ static int pushLayer(App& a, const ImageLayer& l) {
   return n;
 }
 
+static bool layerSlotsFree(const App& a, int need) {
+  int n = 0;
+  for (const ImageLayer& l : a.params.img) n += l.enabled ? 0 : 1;
+  return n >= need;
+}
+
 static bool setLayerPath(ImageLayer& l, const std::string& path) {
   if (path.size() >= sizeof(l.path)) return false;
   std::memset(l.path, 0, sizeof(l.path));
@@ -1425,8 +1511,9 @@ static void drawTextCard(App& a, ImageLayer& l) {
     ImGui::Checkbox(tr(T_ThaiOnly), &a.fontThai);
     std::string q = a.fontFilter;
     for (char& c : q) c = (char)tolower((unsigned char)c);
+    const std::vector<FontEntry> fonts = fontList();  // a copy: `shown` points into it
     std::vector<const FontEntry*> shown;
-    for (const FontEntry& f : fontList()) {
+    for (const FontEntry& f : fonts) {
       if (a.fontThai && !f.thai) continue;
       if (!q.empty()) {
         std::string low = f.family;
@@ -1436,7 +1523,7 @@ static void drawTextCard(App& a, ImageLayer& l) {
       shown.push_back(&f);
     }
     // Each row: the name, and under it a sample written in that font.
-    const float sampleH = std::round(30.f * s), nameH = ImGui::GetTextLineHeight();
+    const float sampleH = clampf(std::round(30.f * s), 8.f, 256.f), nameH = ImGui::GetTextLineHeight();
     const float rowH = nameH + sampleH + 6.f * s;
     const float rowW = ImGui::GetContentRegionAvail().x;
     int made = 0;  // samples are drawn with GDI: a few per frame keeps scrolling smooth
@@ -1560,7 +1647,7 @@ static void drawDrawCard(App& a) {
 }
 
 static std::string svgNum(float v) {
-  char b[32];
+  char b[64];
   snprintf(b, sizeof(b), "%.1f", v);
   return b;
 }
@@ -1569,6 +1656,7 @@ static std::string svgNum(float v) {
 // full-photo sketch layer. Coordinates are photo pixels, so strokes keep their width.
 static void commitShape(App& a) {
   std::vector<float>& P = a.drawPts;
+  for (float& v : P) v = std::isfinite(v) ? std::clamp(v, -20.f, 20.f) : 0.f;  // a mouse far off the photo
   if (P.size() < 4) return;
   EditParams& p = a.params;
   int Wo = std::max(1, a.R.orientedW()), Ho = std::max(1, a.R.orientedH());
@@ -1580,16 +1668,19 @@ static void commitShape(App& a) {
     size_t at = svg.find("data-cr-sketch=\"");
     int lw = 0, lh = 0;
     a.R.layerSize(p.img[a.selLayer].id, lw, lh);
-    if (at != std::string::npos && lw > 0 && sscanf(svg.c_str() + at + 16, "%f %f", &sw, &sh) == 2 && sw > 0 && sh > 0) {
+    if (at != std::string::npos && lw > 0 && sscanf(svg.c_str() + at + 16, "%f %f", &sw, &sh) == 2 && sw > 0 && sh > 0 &&
+        sw < 1e6f && sh < 1e6f) {
       target = a.selLayer;
       orToLayer = invertM3(layerToOriented(p.img[target], Wo, Ho, lw, lh));
+    } else {
+      sw = (float)Wo, sh = (float)Ho;  // not ours to add to: a new layer, in photo pixels
     }
   }
   auto map = [&](float u, float v, float& x, float& y) {
     float lu = u, lv = v;
     if (target >= 0) applyM3(orToLayer, u, v, lu, lv);
-    x = lu * sw;
-    y = lv * sh;
+    x = std::isfinite(lu) ? std::clamp(lu * sw, -1e7f, 1e7f) : 0.f;
+    y = std::isfinite(lv) ? std::clamp(lv * sh, -1e7f, 1e7f) : 0.f;
   };
   std::string stroke = colorHex(packColor(a.drawStroke) | 0xFF);
   char op[48];
@@ -1692,7 +1783,7 @@ static bool textDrawCanvas(App& a, const Geometry& g, ImVec2 tl, float dW, float
         a.drawPts[3] = v;
       }
     }
-    if (a.layerDrag == 6) {  // live outline of the shape being drawn
+    if (a.layerDrag == 6 && a.drawPts.size() >= 4) {  // live outline of the shape being drawn
       ImU32 c = ImGui::ColorConvertFloat4ToU32(ImVec4(a.drawStroke[0], a.drawStroke[1], a.drawStroke[2], std::max(0.4f, a.drawStroke[3])));
       ImVec2 e0 = scr(0, 0), e1 = scr(1, 0);
       float px = std::max(1.f, a.drawWidth * std::hypot(e1.x - e0.x, e1.y - e0.y) / std::max(1, a.R.orientedW()));
@@ -1793,21 +1884,26 @@ static void drawNewCanvasDialog(App& a) {
         time_t now = time(nullptr);
         tm lt;
         localtime_s(&lt, &now);
-        strftime(name, sizeof(name), "Canvas_%Y%m%d_%H%M%S.png", &lt);
-        out = dir + "\\" + name;
+        strftime(name, sizeof(name), "Canvas_%Y%m%d_%H%M%S", &lt);
+        out = freePath(dir, name, ".png");
       } else {
         out = saveImageDialog(glfwGetWin32Window(a.win), a.S.lastDir + "\\canvas.png", true);
       }
       if (!out.empty()) {
-        std::vector<uint8_t> rgb((size_t)a.canvasW * a.canvasH * 3);
+        std::vector<uint8_t> rgb;
+        std::string err;
+        try {
+          rgb.resize((size_t)a.canvasW * a.canvasH * 3);
+        } catch (const std::exception&) {
+          err = "out of memory";
+        }
         uint8_t c[3] = {(uint8_t)std::lround(a.canvasBg[0] * 255), (uint8_t)std::lround(a.canvasBg[1] * 255),
                         (uint8_t)std::lround(a.canvasBg[2] * 255)};
-        for (size_t i = 0; i < (size_t)a.canvasW * a.canvasH; i++) std::memcpy(&rgb[i * 3], c, 3);
-        std::string err;
-        if (writeImage(out, rgb.data(), a.canvasW, a.canvasH, true, 92, err)) {
+        for (size_t i = 0; i + 2 < rgb.size(); i += 3) std::memcpy(&rgb[i], c, 3);
+        if (err.empty() && writeImage(out, rgb.data(), a.canvasW, a.canvasH, true, 92, err)) {
           a.mode = 0;
+          a.composeFor = out;
           openImage(a, out);
-          a.pendingCompose = true;
         } else {
           showToast(a, std::string(tr(T_ExportFailed)) + ": " + err);
         }
@@ -1863,9 +1959,40 @@ static void fmDab(App& a, float x, float y) {
   a.fmTexDirty = true;
 }
 
+// Another letter or font: the undo copy and the built file belong to the previous one.
+static void fmSelect(App& a, int sel) {
+  a.fmSel = sel;
+  a.fmTexDirty = true;
+  a.fmUndo.clear();
+  a.fmHasUndo = false;
+}
+
+static void fmOpen(App& a, const std::string& name) {
+  std::string err;
+  if (!openFontProject(name, a.fm, err)) {
+    showToast(a, err);
+    return;
+  }
+  snprintf(a.fmName, sizeof(a.fmName), "%s", a.fm.name.c_str());
+  a.fmLastTtf.clear();
+  a.fmProjects = listFontProjects();
+  fmSelect(a, 0);
+}
+
+static void fmSave(App& a) {
+  std::string err;
+  if (!saveGlyph(a.fm, a.fmSel, err)) showToast(a, err.empty() ? std::string("cannot save this letter") : err);
+}
+
+static void fmRemember(App& a) {
+  a.fmUndo = a.fm.ink[a.fmSel];
+  a.fmHasUndo = true;
+}
+
 static void drawFontMakerDialog(App& a) {
   float s = a.scale;
   if (a.openFontMaker) {
+    a.fmProjects = listFontProjects();
     ImGui::OpenPopup("###fontmaker");
     a.openFontMaker = false;
   }
@@ -1882,25 +2009,12 @@ static void drawFontMakerDialog(App& a) {
   ImGui::SetNextItemWidth(260 * s);
   ImGui::InputTextWithHint("##fmname", tr(T_FmName), a.fmName, sizeof(a.fmName));
   ImGui::SameLine();
-  if (uiPill(trId(T_FmOpen, "fmopen"), false)) {
-    if (openFontProject(a.fmName, a.fm, err)) {
-      a.fmSel = 0;
-      a.fmTexDirty = true;
-    } else {
-      showToast(a, err);
-    }
-  }
-  std::vector<std::string> projects = listFontProjects();
+  if (uiPill(trId(T_FmOpen, "fmopen"), false)) fmOpen(a, a.fmName);
+  const std::vector<std::string> projects = a.fmProjects;
   for (size_t i = 0; i < projects.size() && i < 6; i++) {
     ImGui::SameLine();
     ImGui::PushID((int)i);
-    if (uiPill(projects[i].c_str(), a.fm.name == projects[i])) {
-      snprintf(a.fmName, sizeof(a.fmName), "%s", projects[i].c_str());
-      if (openFontProject(projects[i], a.fm, err)) {
-        a.fmSel = 0;
-        a.fmTexDirty = true;
-      }
-    }
+    if (uiPill(projects[i].c_str(), a.fm.name == projects[i])) fmOpen(a, projects[i]);
     ImGui::PopID();
   }
   if (a.fm.ink.empty()) {
@@ -1930,12 +2044,10 @@ static void drawFontMakerDialog(App& a) {
     }
     std::string lab = isThaiMark(cs[i]) ? "\xe0\xb8\xad" + cpUtf8(cs[i]) : cpUtf8(cs[i]);
     ImVec2 p0 = ImGui::GetCursorScreenPos();
-    if (ImGui::Button((lab + "##c").c_str(), ImVec2(bw, bw))) {
-      a.fmSel = (int)i;
-      a.fmTexDirty = true;
-      a.fmUndo.clear();
-    }
+    if (ImGui::Button("##c", ImVec2(bw, bw))) fmSelect(a, (int)i);
     ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 ls = ImGui::CalcTextSize(lab.c_str(), nullptr, false);  // drawn by hand: "#" would read as an id
+    dl->AddText(ImVec2(p0.x + (bw - ls.x) * 0.5f, p0.y + (bw - ls.y) * 0.5f), ImGui::GetColorU32(ImGuiCol_Text), lab.c_str());
     if (drawn) dl->AddCircleFilled(ImVec2(p0.x + bw - 5 * s, p0.y + 5 * s), 3 * s, IM_COL32(127, 200, 169, 255));
     if ((int)i == a.fmSel) dl->AddRect(p0, ImVec2(p0.x + bw, p0.y + bw), pal::kAccent, 2 * s, 0, 2 * s);
     ImGui::PopID();
@@ -1974,8 +2086,10 @@ static void drawFontMakerDialog(App& a) {
     dl->AddCircle(io.MousePos, a.fmBrush * 0.5f * k, a.fmErase ? pal::kText : pal::kAccent, 0, 1.5f);
     ImGui::SetMouseCursor(ImGuiMouseCursor_None);
   }
+  mx = clampf(mx, -200.f, kGlyphCell + 200.f);  // far outside nothing is drawn, so nothing is lost
+  my = clampf(my, -200.f, kGlyphCell + 200.f);
   if (ImGui::IsItemActivated()) {
-    a.fmUndo = a.fm.ink[a.fmSel];
+    fmRemember(a);
     a.fmLast = ImVec2(mx, my);
     fmDab(a, mx, my);
   } else if (act) {
@@ -1984,35 +2098,28 @@ static void drawFontMakerDialog(App& a) {
     for (int t = 1; t <= steps; t++) fmDab(a, a.fmLast.x + dx * t / steps, a.fmLast.y + dy * t / steps);
     a.fmLast = ImVec2(mx, my);
   }
-  if (ImGui::IsItemDeactivated()) saveGlyph(a.fm, a.fmSel, err);
+  if (ImGui::IsItemDeactivated()) fmSave(a);
   // tools under the cell
   ImGui::SetNextItemWidth(cellPx * 0.45f);
   ImGui::SliderFloat(tr(T_FmBrush), &a.fmBrush, 2.f, 60.f, "%.0f");
   ImGui::SameLine();
   if (uiPill(trId(T_FmEraser, "fmer"), a.fmErase)) a.fmErase = !a.fmErase;
-  if (uiPill(trId(T_FmPrev, "fmprev"), false) && a.fmSel > 0) {
-    a.fmSel--;
-    a.fmTexDirty = true;
-  }
+  if (uiPill(trId(T_FmPrev, "fmprev"), false) && a.fmSel > 0) fmSelect(a, a.fmSel - 1);
   ImGui::SameLine();
-  if (uiPill(trId(T_FmNext, "fmnext"), false) && a.fmSel + 1 < (int)cs.size()) {
-    a.fmSel++;
-    a.fmTexDirty = true;
-  }
+  if (uiPill(trId(T_FmNext, "fmnext"), false) && a.fmSel + 1 < (int)cs.size()) fmSelect(a, a.fmSel + 1);
   ImGui::SameLine();
-  ImGui::BeginDisabled(a.fmUndo.empty() && a.fm.ink[a.fmSel].empty());
-  if (uiPill(trId(T_Undo, "fmundo"), false)) {
-    a.fm.ink[a.fmSel] = a.fmUndo;
-    a.fmUndo.clear();
-    saveGlyph(a.fm, a.fmSel, err);
+  ImGui::BeginDisabled(!a.fmHasUndo);
+  if (uiPill(trId(T_Undo, "fmundo"), false)) {  // pressed again, it brings the change back
+    a.fm.ink[a.fmSel].swap(a.fmUndo);
+    fmSave(a);
     a.fmTexDirty = true;
   }
   ImGui::EndDisabled();
   ImGui::SameLine();
   if (uiPill(trId(T_FmClear, "fmclr"), false)) {
-    a.fmUndo = a.fm.ink[a.fmSel];
+    fmRemember(a);
     a.fm.ink[a.fmSel].clear();
-    saveGlyph(a.fm, a.fmSel, err);
+    fmSave(a);
     a.fmTexDirty = true;
   }
   if (uiPill(trId(T_FmImport, "fmimp"), false)) {
@@ -2020,9 +2127,9 @@ static void drawFontMakerDialog(App& a) {
     std::vector<uint8_t> g;
     if (!f.empty()) {
       if (importGlyphImage(f, g, err)) {
-        a.fmUndo = a.fm.ink[a.fmSel];
+        fmRemember(a);
         a.fm.ink[a.fmSel].swap(g);
-        saveGlyph(a.fm, a.fmSel, err);
+        fmSave(a);
         a.fmTexDirty = true;
       } else {
         showToast(a, err);
@@ -2051,7 +2158,7 @@ static void drawFontMakerDialog(App& a) {
         snprintf(b, sizeof(b), tr(T_FmDrawn), n, (int)cs.size());
         showToast(a, b);
       }
-      a.fmTexDirty = true;
+      fmSelect(a, a.fmSel);  // the sheet may have replaced this letter: the old undo copy is stale
     }
   }
   uiHint(tr(T_FmSheetHint));
@@ -2156,6 +2263,11 @@ static void genEraseAt(App& a, float u, float v, float r) {
   a.genMask.swap(out);
 }
 
+static void wipeKey(std::string& k) {
+  if (!k.empty()) orouter::wipe(&k[0], k.size());
+  k.clear();
+}
+
 // Checks the saved key with OpenRouter (worker thread): valid?, what it spent, credit left.
 static void genCheckKey(App& a) {
   if (a.orCheck.active || a.orKey.empty()) return;
@@ -2166,8 +2278,13 @@ static void genCheckKey(App& a) {
   if (a.orKeyState != 2) a.orKeyState = 1;  // keep "connected" visible while it only refreshes
   orouter::resetCancel(orouter::kModelList);
   a.orCheck.th = std::thread([&C = a.orCheck]() {
-    C.err.clear();
-    C.ok = orouter::keyInfo(C.key, C.info, C.err);
+    try {
+      C.err.clear();
+      C.ok = orouter::keyInfo(C.key, C.info, C.err);
+    } catch (const std::exception& e) {
+      C.ok = false;
+      C.err = e.what();
+    }
     C.done = true;
     glfwPostEmptyEvent();
   });
@@ -2186,9 +2303,15 @@ static void genFetchModels(App& a) {
   a.orList.done = false;
   orouter::resetCancel(orouter::kModelList);
   a.orList.th = std::thread([&L = a.orList]() {
-    L.models.clear();
-    L.err.clear();
-    if (orouter::fetchModels(L.models, L.err)) orouter::saveModelCache(L.models);
+    try {
+      L.models.clear();
+      L.err.clear();
+      if (orouter::fetchModels(L.models, L.err)) orouter::saveModelCache(L.models);
+      else L.models.clear();
+    } catch (const std::exception& e) {
+      L.models.clear();
+      L.err = e.what();
+    }
     L.done = true;
     glfwPostEmptyEvent();
   });
@@ -2241,8 +2364,11 @@ static void genPoll(App& a) {
   if (a.orCheck.active && a.orCheck.done) {
     a.orCheck.th.join();
     a.orCheck.active = false;
-    if (a.orCheck.key != a.orKey) return;  // the key was changed meanwhile
-    if (a.orCheck.ok) {
+    bool same = a.orCheck.key == a.orKey;
+    wipeKey(a.orCheck.key);
+    if (!same) {  // the key was changed meanwhile: check the new one
+      genCheckKey(a);
+    } else if (a.orCheck.ok) {
       a.orKeyState = 2;
       a.orInfo = a.orCheck.info;
     } else {
@@ -2271,6 +2397,15 @@ static void genStart(App& a, bool asLayer) {
     return;
   }
   if (task != GEN_NEW && !a.hasImage) return;
+  // The result must have somewhere to go before anything is paid for.
+  if ((task != GEN_NEW || asLayer) && !layerSlotsFree(a, task == GEN_MOVE ? 2 : 1)) {
+    showToast(a, tr(T_MaxImgLayers));
+    return;
+  }
+  if (task != GEN_NEW && layerContentDir(a.path).size() + 40 >= (size_t)kLayerPathMax) {
+    showToast(a, tr(T_PathTooLong));
+    return;
+  }
   if (a.gen.th.joinable()) a.gen.th.join();
   GenInput in;
   in.task = task;
@@ -2294,11 +2429,51 @@ static void genStart(App& a, bool asLayer) {
   a.gen.active = true;
   a.gen.done = false;
   orouter::resetCancel(orouter::kGenerate);
-  a.gen.th = std::thread([&J = a.gen, in]() {
-    runGen(in, J.out);
+  a.gen.th = std::thread([&J = a.gen, in = std::move(in)]() mutable {
+    runGen(in, J.out);  // catches its own exceptions
+    wipeKey(in.key);
     J.done = true;
     glfwPostEmptyEvent();
   });
+}
+
+static ImageLayer genImageLayer(const GenLayer& g, int id) {
+  ImageLayer l;
+  std::memset((void*)&l, 0, sizeof(l));
+  if (!setLayerPath(l, g.file)) return l;  // not enabled
+  l.enabled = 1;
+  l.kind = LAYER_AI;
+  l.id = id;
+  l.cx = g.cx;
+  l.cy = g.cy;
+  l.scale = g.scale;
+  l.opacity = 100.f;
+  l.feather = 5.f;
+  return l;
+}
+
+// The photo was closed while the AI worked: the result is paid for, so it goes into that photo's
+// saved edit and is there when the photo is opened again.
+static bool genAddToClosedPhoto(const std::string& photo, const std::vector<GenLayer>& layers) {
+  std::string sc;
+  EditParams p;
+  if (readSidecar(photo, sc)) deserializeParams(sc, p, true);
+  LayerStore strokes;  // ids with eraser strokes are taken too
+  strokes.parseStrokes(sc);
+  int n = 0;
+  ImageLayer tmp[kMaxImgLayers];
+  std::memset((void*)tmp, 0, sizeof(tmp));
+  for (const ImageLayer& e : p.img)
+    if (e.enabled) tmp[n++] = e;
+  std::memcpy(p.img, tmp, sizeof(tmp));
+  int added = 0;
+  for (const GenLayer& g : layers) {
+    ImageLayer l = genImageLayer(g, strokes.nextId(p));
+    if (!l.enabled || n >= kMaxImgLayers) continue;
+    p.img[n++] = l;
+    added++;
+  }
+  return added && writeSidecar(photo, serializeParams(p, true) + sidecarStrokeLines(sc));
 }
 
 static void finishGen(App& a) {
@@ -2321,20 +2496,18 @@ static void finishGen(App& a) {
     else openImage(a, o.newImage);
     return;
   }
-  if (a.gen.photo != a.path) return;  // another photo was opened meanwhile
+  if (a.gen.photo != a.path || a.load.active) {  // another photo was opened (or is opening)
+    if (a.gen.photo == a.path) saveSidecar(a);
+    if (genAddToClosedPhoto(a.gen.photo, o.layers)) {
+      showToast(a, std::string(tr(T_GenOtherPhoto)) + " " + fileName(a.gen.photo));
+      if (a.gen.photo == a.path) sidecarChanged(a, a.path, T_ToolGen);
+    }
+    return;
+  }
   int last = -1;
   for (const GenLayer& g : o.layers) {
-    ImageLayer l;
-    std::memset((void*)&l, 0, sizeof(l));
-    l.enabled = 1;
-    l.kind = LAYER_AI;
-    l.id = a.layers.nextId(a.params);
-    l.cx = g.cx;
-    l.cy = g.cy;
-    l.scale = g.scale;
-    l.opacity = 100.f;
-    l.feather = 5.f;
-    if (!setLayerPath(l, g.file)) continue;
+    ImageLayer l = genImageLayer(g, a.layers.nextId(a.params));
+    if (!l.enabled) continue;
     int idx = pushLayer(a, l);
     if (idx < 0) break;
     last = idx;
@@ -2398,7 +2571,7 @@ static void genStatus(App& a) {
   switch (a.orKeyState) {
     case 2: {
       std::string t = std::string(tr(T_GenConnected)) + "  " + masked;
-      char b[96];
+      char b[300];
       if (a.orInfo.usage >= 0) {
         snprintf(b, sizeof(b), tr(T_GenSpent), a.orInfo.usage);
         t += "  \xc2\xb7  " + std::string(b);
@@ -2460,7 +2633,7 @@ static void genErrorBox(App& a) {
   ImGui::TextUnformatted(tr(msg));
   if (kind == orouter::ERR_OTHER || kind == orouter::ERR_REFUSED || kind == orouter::ERR_BUSY || kind == orouter::ERR_CREDIT) {
     ImGui::PushStyleColor(ImGuiCol_Text, pal::kFaint);
-    ImGui::TextUnformatted(a.genErr.substr(0, 300).c_str());  // OpenRouter's own words, for support
+    ImGui::TextUnformatted(clipUtf8(a.genErr, 300).c_str());  // OpenRouter's own words, for support
     ImGui::PopStyleColor();
   }
   ImGui::PopTextWrapPos();
@@ -2501,6 +2674,7 @@ static void drawGenKeyForm(App& a) {
     } else if (!orouter::saveKey(k, err)) {
       showToast(a, err);
     } else {
+      wipeKey(a.orKey);
       a.orKey = k;
       a.orEditKey = false;
       a.orKeyState = 0;
@@ -2509,6 +2683,7 @@ static void drawGenKeyForm(App& a) {
       showToast(a, tr(T_GenKeySaved));
     }
     orouter::wipe(a.orKeyBuf, sizeof(a.orKeyBuf));
+    wipeKey(k);
   }
   ImGui::SameLine();
   if (uiPill(trId(T_GenKeyGet, "orget"), false)) orouter::openKeysPage();
@@ -2570,7 +2745,7 @@ static void drawGenCard(App& a) {
     bool paid = false;
     std::string pt = orouter::priceText(m, needEdits, a.genHiRes, &paid);
     if (!pt.empty()) {
-      char pb[64];
+      char pb[200];
       snprintf(pb, sizeof(pb), tr(T_GenPerImage), pt.c_str());
       tags += (tags.empty() ? "" : "  ") + std::string(pb);
       if (paid) tags += std::string(" (") + tr(T_GenPaidBefore) + ")";
@@ -2678,7 +2853,7 @@ static void drawGenCard(App& a) {
   ImGui::Dummy(ImVec2(0, 8.f * s));
   if (busy) {
     int secs = (int)(glfwGetTime() - a.gen.started);
-    char b[256];
+    char b[512];
     int st = a.gen.stage;
     if (st == GEN_STAGE_WAIT) snprintf(b, sizeof(b), tr(T_GenStageWait), a.gen.modelName.c_str(), secs);
     else snprintf(b, sizeof(b), tr(st == GEN_STAGE_PLACE ? T_GenStagePlace : T_GenStagePrep), secs);
@@ -2690,7 +2865,7 @@ static void drawGenCard(App& a) {
   } else {
     std::string price;
     if (cur) price = cur->free ? std::string(tr(T_GenFree)) : orouter::priceText(*cur, needEdits, a.genHiRes);
-    char go[160];
+    char go[300];
     ImGui::BeginDisabled(!cur || (a.genTask != GEN_NEW && !a.hasImage) || a.orKeyState == 3);
     if (a.genTask == GEN_NEW) {
       snprintf(go, sizeof(go), tr(T_GenGoPrice), price.c_str());
@@ -2711,7 +2886,7 @@ static void drawGenCard(App& a) {
   if (a.genResult && !busy && a.genErr.empty()) {
     std::string done = tr(a.genResult == 2 ? T_GenResultNew : T_GenResultLayer);
     if (a.genLastCost >= 0) {
-      char b[96];
+      char b[300];
       snprintf(b, sizeof(b), tr(T_GenCost), a.genLastCost);
       done += "  " + std::string(b);
     }
@@ -2724,8 +2899,7 @@ static void drawGenCard(App& a) {
   ImGui::SameLine();
   if (uiPill(trId(T_GenRemoveKey, "orrm"), false)) {
     orouter::clearKey();
-    orouter::wipe(&a.orKey[0], a.orKey.size());
-    a.orKey.clear();
+    wipeKey(a.orKey);
     a.orKeyState = 0;
     a.orInfo = orouter::KeyInfo();
   }
@@ -2749,7 +2923,7 @@ static void drawLayersPanel(App& a) {
       ImGui::PopStyleColor();
     }
     if (p.heals > 0) {
-      char buf[96];
+      char buf[256];
       snprintf(buf, sizeof(buf), tr(T_MagicCount), p.heals);
       ImGui::TextUnformatted(buf);
       ImGui::SameLine();
@@ -2808,7 +2982,7 @@ static void drawLayersPanel(App& a) {
     dl->PushClipRect(ImVec2(tx, p0.y), ImVec2(p0.x + w - 60.f * s, p0.y + rowH), true);
     dl->AddText(ImVec2(tx, p0.y + 5.f * s), l.hidden ? pal::kFaint : pal::kText, name.c_str());
     const char* st = layerStatus(a, l);
-    char sub[96];
+    char sub[256];
     if (st) snprintf(sub, sizeof(sub), "%s", st);
     else snprintf(sub, sizeof(sub), "%.0f%%%s", l.opacity, l.keep ? "  \xc2\xb7  AI" : "");
     ImGui::PushFont(g_fontSmall);
@@ -2879,6 +3053,7 @@ static void drawLayersPanel(App& a) {
   }
   if (uiPill(trId(T_RemoveLayer, "lrm"), false, IM_COL32(255, 140, 120, 255))) removeAt = i;
   uiCardEnd();
+  if (a.selLayer != i) return;  // moved up or down: `l` is another layer now, the next frame shows the right one
 
   if (l.kind == LAYER_TEXT) drawTextCard(a, l);
   if (l.kind == LAYER_PHOTO) {  // AI cut-out: photos only
@@ -3021,7 +3196,10 @@ static void finishRecover(App& a) {
   ai::Recovery rec = std::move(a.recJob.rec);
   a.recJob.rec = ai::Recovery();
   a.recJob.seg = ai::SegResult();
-  if (a.recJob.path != a.path) return;
+  if (a.recJob.path != a.path) {  // another photo was opened meanwhile: it may have been waiting
+    if (a.hasImage && a.params.recover > 0 && a.recPath != a.path) startRecover(a);
+    return;
+  }
   if (!a.recJob.ok) {
     showToast(a, std::string(tr(T_AiUnavailable)) + ": " + a.recJob.err);
     return;
@@ -3040,7 +3218,7 @@ static void finishRecover(App& a) {
     a.hist.push(a.params, T_Recover);
     saveSidecar(a);
   }
-  char msg[128];
+  char msg[300];
   if (rec.ms > 0)
     snprintf(msg, sizeof(msg), "%s %.1f%% %s", tr(T_Recovered), rec.blown * 100.f, tr(T_OfImage));
   else
@@ -3057,7 +3235,7 @@ static float blownFromHistogram(const App& a) {
 
 static void drawRecoverPanel(App& a) {
   float blown = blownFromHistogram(a);
-  char info[96];
+  char info[256];
   snprintf(info, sizeof(info), "%s: %.1f%%", tr(T_BlownShare), blown * 100.f);
   uiHint(info);
   // A small meter: how much of the photo is pure white.
@@ -3081,11 +3259,9 @@ static void drawRecoverPanel(App& a) {
     a.hoverLayer = 4;  // show the rebuilt areas
 }
 
-static EditParams blendAuto(const App& a, float strength) {
-  EditParams p = ai::blendStyle(a.params, a.autoOpt, strength / 100.f);
-  copyLayers(p, a.autoOpt);  // region layers come with the auto result
-  return p;
-}
+// Tone and colour only: regions, photo layers and erasures stay as they are now. (They used to be
+// copied from the moment Auto edit ran, which threw away layers added after it.)
+static EditParams blendAuto(const App& a, float strength) { return ai::blendStyle(a.params, a.autoOpt, strength / 100.f); }
 
 // Blocking (~1-3 s, models load once): scene + target + regions + CLIP-ranked variants.
 static void applyAutoEdit(App& a) {
@@ -3115,6 +3291,8 @@ static void applyAutoEdit(App& a) {
   a.autoScene = res.scene;
   a.autoConf = res.sceneConf;
   a.params = blendAuto(a, a.autoStrength);
+  std::memcpy(a.params.layers, a.autoOpt.layers, sizeof(a.params.layers));  // region layers come with the result
+  a.params.recover = a.autoOpt.recover;
   storeCropUser(a);
   a.er.changed = true;
   a.er.commit = T_AutoEdit;
@@ -3135,7 +3313,7 @@ static void drawAutoEdit(App& a) {
   ImGui::Dummy(ImVec2(0, 2.f * a.scale));
   if (uiPrimaryButton(trId(T_AutoEdit, "autoedit"))) applyAutoEdit(a);
   if (a.autoValid) {
-    char sc[128];
+    char sc[300];
     snprintf(sc, sizeof(sc), "%s: %s (%.0f%%)", tr(T_Scene), sceneName(a.autoScene), a.autoConf * 100.f);
     uiHint(sc);
     float before = a.autoStrength;
@@ -3179,6 +3357,8 @@ static void applyAspect(App& a) {
     hn = 1.f;
     wn = Hf * A / Wf;
   }
+  wn = std::min(wn, 1.f);
+  hn = std::min(hn, 1.f);
   float cx = p.cropX + p.cropW * 0.5f, cy = p.cropY + p.cropH * 0.5f;
   p.cropW = wn;
   p.cropH = hn;
@@ -3233,18 +3413,18 @@ static void cropOverlay(App& a, ImVec2 tl, float dW, float dH, bool active) {
     int h = a.cropHandle;
     if (h == 8) {
       float w = Rr - L, hh = B - T;
-      L = std::clamp(L + dx, 0.f, 1.f - w);
-      T = std::clamp(T + dy, 0.f, 1.f - hh);
+      L = clampf(L + dx, 0.f, 1.f - w);
+      T = clampf(T + dy, 0.f, 1.f - hh);
       Rr = L + w;
       B = T + hh;
     } else {
       bool left = h == 0 || h == 2 || h == 4, right = h == 1 || h == 3 || h == 5;
       bool top = h == 0 || h == 1 || h == 6, bottom = h == 2 || h == 3 || h == 7;
       const float mn = 0.02f;
-      if (left) L = std::clamp(L + dx, 0.f, Rr - mn);
-      if (right) Rr = std::clamp(Rr + dx, L + mn, 1.f);
-      if (top) T = std::clamp(T + dy, 0.f, B - mn);
-      if (bottom) B = std::clamp(B + dy, T + mn, 1.f);
+      if (left) L = clampf(L + dx, 0.f, Rr - mn);
+      if (right) Rr = std::min(1.f, clampf(Rr + dx, L + mn, 1.f));
+      if (top) T = clampf(T + dy, 0.f, B - mn);
+      if (bottom) B = std::min(1.f, clampf(B + dy, T + mn, 1.f));
       if (A > 0.f && h < 4) {  // height follows width, anchored at the opposite corner
         float hn = (Rr - L) * Wf / A / Hf;
         float maxH = top ? B : 1.f - T;
@@ -3637,8 +3817,7 @@ static void drawRail(App& a) {
   float sp = ImGui::GetStyle().ItemSpacing.y;
   float fixedH = 14.f * s + sp + 2 * (12.f * s + sp);  // top gap + the two group breaks
   float w = ImGui::GetContentRegionAvail().x;
-  float h = std::clamp((ImGui::GetWindowHeight() - fixedH - 8.f * s) / PG_COUNT - sp, ImGui::GetTextLineHeight() + 6.f * s,
-                       36.f * s);
+  float h = clampf((ImGui::GetWindowHeight() - fixedH - 8.f * s) / PG_COUNT - sp, ImGui::GetTextLineHeight() + 6.f * s, 36.f * s);
   ImDrawList* dl = ImGui::GetWindowDrawList();
   ImGui::Dummy(ImVec2(0, 14.f * s));
   for (int i = 0; i < PG_COUNT; i++) {
@@ -4061,6 +4240,11 @@ static void drawCanvas(App& a) {
   }
 
   bool crop = a.cropMode;
+  if (!crop && a.cropHandle >= 0) {  // crop mode was left in the middle of a drag: keep what is shown
+    a.cropHandle = -1;
+    storeCropUser(a);
+    a.er.commit = T_Crop;
+  }
   const EditParams& shown = a.hoverActive ? a.hoverParams : a.params;
   Geometry g = computeGeometry(shown, a.R.srcW(), a.R.srcH(), a.R.orientation(), crop);
   float outW = (float)g.outW, outH = (float)g.outH;
@@ -4388,8 +4572,8 @@ static void drawTour(App& a) {
   if (has) {
     bool tall = (hb.y - ha.y) > ds.y * 0.5f;
     auto fits = [&](ImVec2 p) { return p.x >= 10 && p.y >= 10 && p.x + cw <= ds.x - 10 && p.y + ch <= ds.y - 10; };
-    float cx = std::clamp((ha.x + hb.x) * 0.5f - cw * 0.5f, 10.f, ds.x - cw - 10.f);
-    float cyy = std::clamp((ha.y + hb.y) * 0.5f - ch * 0.5f, 10.f, ds.y - ch - 10.f);
+    float cx = clampf((ha.x + hb.x) * 0.5f - cw * 0.5f, 10.f, ds.x - cw - 10.f);
+    float cyy = clampf((ha.y + hb.y) * 0.5f - ch * 0.5f, 10.f, ds.y - ch - 10.f);
     ImVec2 below(cx, hb.y + gap), above(cx, ha.y - gap - ch), right(hb.x + gap, cyy), left(ha.x - gap - cw, cyy);
     ImVec2 order[4];
     if (tall) order[0] = right, order[1] = left, order[2] = below, order[3] = above;
@@ -4402,7 +4586,7 @@ static void drawTour(App& a) {
         break;
       }
     if (!placed)  // nothing fits beside it: overlap the target's inner corner
-      pos = ImVec2(std::clamp(hb.x - cw - gap, 10.f, ds.x - cw - 10.f), std::clamp(hb.y - ch - gap, 10.f, ds.y - ch - 10.f));
+      pos = ImVec2(clampf(hb.x - cw - gap, 10.f, ds.x - cw - 10.f), clampf(hb.y - ch - gap, 10.f, ds.y - ch - 10.f));
   }
   pos.x = std::floor(pos.x), pos.y = std::floor(pos.y);
   ImVec2 pe(pos.x + cw, pos.y + ch);
@@ -4551,11 +4735,9 @@ static void drawPopups(App& a) {
     if (ImGui::Button(trId(T_Cancel, "pcancel"), ImVec2(bw, 0))) ImGui::CloseCurrentPopup();
     ImGui::SameLine();
     if ((uiPrimaryButton(trId(T_Save, "psave"), ImVec2(bw, 0)) || enter) && a.presetName[0]) {
-      std::string name = a.presetName;
-      for (char& ch : name)
-        if (strchr("\\/:*?\"<>|", ch)) ch = '_';
       ensureDir(presetsDir());
-      writeTextFile(presetsDir() + "\\" + name + kLookExt, serializeParams(a.params, false));
+      std::string file = presetsDir() + "\\" + safeFileStem(a.presetName, "look") + kLookExt;
+      if (!writeTextFile(file, serializeParams(a.params, false))) showToast(a, std::string(tr(T_ExportFailed)) + ": " + fileName(file));
       loadPresets(a);
       ImGui::CloseCurrentPopup();
     }
@@ -4601,9 +4783,11 @@ static void drawPopups(App& a) {
 static void handleShortcuts(App& a) {
   ImGuiIO& io = ImGui::GetIO();
   if (io.WantTextInput || a.tourStep >= 0 || a.runner.open) return;  // the game owns the keys while open
+  if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) return;  // a dialog is in front
   if (ImGui::IsKeyPressed(ImGuiKey_F1, false)) tourGo(a, 0);
   if (io.KeyCtrl && (ImGui::IsKeyPressed(ImGuiKey_Equal, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadAdd, false))) stepTextSize(a, +1);
   if (io.KeyCtrl && (ImGui::IsKeyPressed(ImGuiKey_Minus, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadSubtract, false))) stepTextSize(a, -1);
+  if (a.exp.stage == 1) return;
   if (io.KeyCtrl && (ImGui::IsKeyPressed(ImGuiKey_0, false) || ImGui::IsKeyPressed(ImGuiKey_Keypad0, false))) requestTextSize(a, 100);
   bool ctrl = io.KeyCtrl;
   if (ctrl && ImGui::IsKeyPressed(ImGuiKey_O, false)) doOpenDialog(a);
@@ -4750,6 +4934,9 @@ static void buildUI(App& a) {
     ImGui::GetWindowDrawList()->AddLine(p, ImVec2(p.x + ImGui::GetWindowWidth(), p.y), pal::kFrame, 1.f);
   }
 
+  // While an export renders, the photo and its layers must not change under it.
+  const bool frozen = a.exp.stage == 1;
+  if (frozen) ImGui::BeginDisabled();
   float railW = 136 * s, panelW = 340 * s;
   float bodyH = ImGui::GetContentRegionAvail().y - statusH;
   if (a.mode == 1) {
@@ -4781,6 +4968,7 @@ static void buildUI(App& a) {
     drawCanvasOverlays(a, c0, csz);
     ImGui::EndChild();
   }
+  if (frozen) ImGui::EndDisabled();
   ImGui::PushStyleColor(ImGuiCol_ChildBg, pal::kRail);
   ImGui::BeginChild("##status", ImVec2(0, statusH), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
   drawStatusBar(a);
@@ -4796,10 +4984,10 @@ static void buildUI(App& a) {
     uh.scale = s;
     uh.autoCheck = &a.S.updAuto;
     uh.skip = &a.S.updSkip;
-    uh.canRestart = a.exp.stage == 0 && !a.batch.busy();
-    uh.restart = [&a]() {
-      saveSettings(a.S);
-      if (a.upd.restart(a.hasImage ? a.path : std::string())) glfwSetWindowShouldClose(a.win, 1);
+    uh.canRestart = a.exp.stage == 0 && !a.batch.busy() && !a.load.active && !a.gen.active && !a.cull.saving() && !a.styles.creating();
+    uh.restart = [&a]() {  // the new program starts once this one has saved everything (see main)
+      a.restartAfter = true;
+      glfwSetWindowShouldClose(a.win, 1);
     };
     drawUpdateDialog(a.upd, uh, a.openUpdate);
   }
@@ -4813,6 +5001,7 @@ static void buildUI(App& a) {
     ah.bottomGap = a.batch.busy() ? 118.f * s : 0.f;
     ah.openPath = a.hasImage ? a.path : std::string();
     ah.openPhoto = [&a](const std::string& p) {
+      if (networkOrDevicePath(p)) return;  // the name comes from another program
       a.mode = 0;
       openImage(a, p);
     };
@@ -4821,10 +5010,7 @@ static void buildUI(App& a) {
   ImGui::End();
   drawTour(a);
 
-  if (a.er.commit >= 0 && a.hasImage) {
-    a.hist.push(a.params, a.er.commit, a.er.extra);
-    saveSidecar(a);
-  }
+  commitEdit(a);
 }
 
 // ---------------------------------------------------------------- setup
@@ -4878,8 +5064,7 @@ static ImFont* addUiFont(const std::string& dir, const char* latin, const char* 
 
 static void setupFonts(float scale) {
   ImGuiIO& io = ImGui::GetIO();
-  const char* windir = getenv("WINDIR");
-  std::string fonts = std::string(windir ? windir : "C:\\Windows") + "\\Fonts\\";
+  std::string fonts = windowsDir() + "\\Fonts\\";  // from Windows, not from %WINDIR%
   float size = std::round(15.f * scale);
   ImFont* regular = addUiFont(fonts, "segoeui.ttf", "LeelawUI.ttf", size);
   if (!regular) regular = io.Fonts->AddFontDefault();
@@ -4903,6 +5088,18 @@ static bool endsWithI(const std::string& s, const char* suf) {
   return true;
 }
 
+static int cliInt(const std::string& s, int lo, int hi) {
+  return (int)std::clamp(strtol(s.c_str(), nullptr, 10), (long)lo, (long)hi);
+}
+static float cliFloat(const std::string& s, float lo, float hi, float def) {
+  float v = strtof(s.c_str(), nullptr);
+  return std::isfinite(v) ? std::clamp(v, lo, hi) : def;
+}
+static const char* glName() {
+  const char* n = (const char*)glGetString(GL_RENDERER);
+  return n ? n : "?";
+}
+
 // CircleRoom.exe --export in.jpg params.pedit|- out.jpg [--long N] [--quality Q]
 // CircleRoom.exe --bench in.jpg
 static int runHeadless(const std::vector<std::string>& args) {
@@ -4914,8 +5111,8 @@ static int runHeadless(const std::vector<std::string>& args) {
   }
   int longEdge = 0, quality = 92;
   for (size_t i = bench ? 3 : 5; i + 1 < args.size(); i += 2) {
-    if (args[i] == "--long") longEdge = atoi(args[i + 1].c_str());
-    if (args[i] == "--quality") quality = atoi(args[i + 1].c_str());
+    if (args[i] == "--long") longEdge = cliInt(args[i + 1], 0, 65535);
+    if (args[i] == "--quality") quality = cliInt(args[i + 1], 1, 100);
   }
   if (!glfwInit()) return 3;
   std::string err;
@@ -4949,7 +5146,7 @@ static int runHeadless(const std::vector<std::string>& args) {
   trimWorkingSet();
   mem("trimmed");
   auto ms = [](Clock::time_point a) { return std::chrono::duration<double, std::milli>(Clock::now() - a).count(); };
-  printf("GPU: %s\nloaded %dx%d (orientation %d) in %.0f ms, RAM %.1f MB\n", (const char*)glGetString(GL_RENDERER),
+  printf("GPU: %s\nloaded %dx%d (orientation %d) in %.0f ms, RAM %.1f MB\n", glName(),
          R.srcW(), R.srcH(), R.orientation(), ms(t0), processPrivateBytes() / 1048576.0);
   EditParams p;
   if (bench) {
@@ -5005,6 +5202,8 @@ static int runHeadless(const std::vector<std::string>& args) {
       auto th0 = Clock::now();
       healStore.parse(t);
       healStore.sync(p, R, args[2], true);
+      std::string he = healStore.takeError();
+      if (!he.empty()) fprintf(stderr, "magic eraser: %s\n", he.c_str());
       printf("magic eraser: %.0f ms\n", ms(th0));
     }
     LayerStore layerStore;
@@ -5043,13 +5242,22 @@ static int runHeadless(const std::vector<std::string>& args) {
 
 // CircleRoom.exe --ai-tokcheck <tests.txt>: compares C++ tokenizers with reference ids (tab separated)
 // CircleRoom.exe --mcp: Model Context Protocol server on stdin/stdout for AI agents.
-static int runMcp() {
+// --root <folder> (repeatable) limits it to these folders.
+static int runMcp(const std::vector<std::string>& args) {
+  std::vector<std::string> roots;
+  for (size_t i = 2; i < args.size(); i++) {
+    if (args[i] != "--root" || i + 1 >= args.size()) {  // a mistyped limit must not mean "no limit"
+      fprintf(stderr, "usage: CircleRoom.exe --mcp [--root <folder>]...\n");
+      return 2;
+    }
+    roots.push_back(args[++i]);
+  }
   if (!glfwInit()) return 3;
   std::string err;
   GLFWwindow* win = createWindow(64, 64, false, err);  // hidden: only the GL context is used
   int rc = 3;
   if (win) {
-    rc = mcpServe(err);
+    rc = mcpServe(err, roots);
     glfwDestroyWindow(win);
   }
   if (rc) fprintf(stderr, "circle-room mcp: %s\n", err.c_str());
@@ -5141,7 +5349,7 @@ static int runAiRecover(const std::vector<std::string>& args) {
   float strength = 100.f;
   bool regions = true;
   for (size_t i = 4; i < args.size(); i++) {
-    if (args[i] == "--strength" && i + 1 < args.size()) strength = (float)atof(args[++i].c_str());
+    if (args[i] == "--strength" && i + 1 < args.size()) strength = cliFloat(args[++i], 0.f, 100.f, 100.f);
     if (args[i] == "--no-regions") regions = false;
   }
   std::string err;
@@ -5160,7 +5368,12 @@ static int runAiRecover(const std::vector<std::string>& args) {
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
   });
-  bool ok = ai::recoverFile(args[2], seg.valid() ? &seg : nullptr, false, rec, err);
+  bool ok = false;
+  try {
+    ok = ai::recoverFile(args[2], seg.valid() ? &seg : nullptr, false, rec, err);
+  } catch (const std::exception& e) {  // the monitor thread must still be joined
+    err = e.what();
+  }
   running = false;
   mon.join();
   if (!ok) {
@@ -5230,8 +5443,8 @@ static int runAiAuto(const std::vector<std::string>& args) {
   std::string ser = serializeParams(res.params, true);
   for (size_t pos = 0; pos < ser.size();) {  // print only the non-default lines
     size_t e = ser.find('\n', pos);
-    std::string line = ser.substr(pos, e - pos);
-    pos = e + 1;
+    std::string line = ser.substr(pos, e == std::string::npos ? e : e - pos);
+    pos = e == std::string::npos ? ser.size() : e + 1;
     EditParams d, one;
     deserializeParams(line, one, true);
     if (!sameParams(d, one)) printf("  %s\n", line.c_str());
@@ -5266,9 +5479,13 @@ static int runAiMask(const std::vector<std::string>& args) {
   LocalLayer l[kMaxLayers] = {};
   l[0].enabled = 1;
   l[0].region = atoi(args[3].c_str());
+  if (l[0].region < 0 || l[0].region >= ai::REG_COUNT) {
+    fprintf(stderr, "region must be 0..%d\n", (int)ai::REG_COUNT - 1);
+    return 2;
+  }
   for (size_t i = 5; i < args.size(); i++) {
     if (args[i] == "--invert") l[0].invert = 1;
-    if (args[i] == "--feather" && i + 1 < args.size()) l[0].feather = (float)atof(args[++i].c_str());
+    if (args[i] == "--feather" && i + 1 < args.size()) l[0].feather = cliFloat(args[++i], 0.f, 100.f, 0.f);
   }
   ai::SegResult seg;
   std::vector<float> guide;
@@ -5326,7 +5543,7 @@ static int runAiStyle(const std::vector<std::string>& args) {
   }
   float strength = 100.f;
   for (size_t i = 5; i + 1 < args.size(); i++)
-    if (args[i] == "--strength") strength = (float)atof(args[i + 1].c_str());
+    if (args[i] == "--strength") strength = cliFloat(args[i + 1], 0.f, 150.f, 100.f);
   auto analyse = [](const std::vector<std::string>& files) {
     ai::Analyzer an;
     an.startFiles(files, false);
@@ -5358,13 +5575,16 @@ static int runAiStyle(const std::vector<std::string>& args) {
   sd.w = si.w;
   sd.h = si.h;
   sd.px8 = si.rgb;
-  small.upload(sd, err);
+  if (!small.upload(sd, err)) {
+    fprintf(stderr, "upload failed: %s\n", err.c_str());
+    return 5;
+  }
   EditParams base;
   ai::StyleResult r = ai::solveStyle(small, set, target[0].hasAi ? target[0].emb : nullptr, base, ai::SG_ALL);
   EditParams p = ai::blendStyle(base, r.params, strength / 100.f);
   printf("refs %zu, tone distance %.4f -> %.4f (%.0f%% closer), %d renders, %.0f ms\n", refs.size(), r.lossBefore,
          r.lossAfter, 100.0 * (1.0 - r.lossAfter / std::max(1e-6f, r.lossBefore)), r.evals, r.ms);
-  for (size_t i = 0; i < refs.size(); i++) printf("  weight %.3f  %s\n", r.weights[i], fileName(refs[i].path).c_str());
+  for (size_t i = 0; i < refs.size() && i < r.weights.size(); i++) printf("  weight %.3f  %s\n", r.weights[i], fileName(refs[i].path).c_str());
   printf("%s", serializeParams(p, false).c_str());
   ImageData img;
   if (!loadImage(args[3], full.maxTextureSize(), img, err) || !full.upload(img, err)) return 5;
@@ -5437,9 +5657,19 @@ static int runAiRank(const std::vector<std::string>& args) {
   return 0;
 }
 
+static int run(const std::vector<std::string>& args);
+
 int main(int, char**) {
   hardenDllSearch();
-  std::vector<std::string> args = commandLineArgs();
+  try {
+    return run(commandLineArgs());
+  } catch (const std::exception& e) {
+    fprintf(stderr, "circle-room: %s\n", e.what());
+    return 1;
+  }
+}
+
+static int run(const std::vector<std::string>& args) {
   if (args.size() >= 2 && args[1] == "--ai-rank") return runAiRank(args);
   if (args.size() >= 2 && args[1] == "--ai-style") return runAiStyle(args);
   if (args.size() >= 2 && args[1] == "--make-style") return runMakeStyle(args);
@@ -5449,7 +5679,7 @@ int main(int, char**) {
   if (args.size() >= 2 && args[1] == "--ai-recover") return runAiRecover(args);
   if (args.size() >= 2 && args[1] == "--ai-tokcheck") return runTokCheck(args);
   if (args.size() >= 2 && args[1] == "--selftest") return runSelfTest(args);
-  if (args.size() >= 2 && args[1] == "--mcp") return runMcp();
+  if (args.size() >= 2 && args[1] == "--mcp") return runMcp(args);
   if (args.size() >= 2 && args[1] == "--ai-models") {  // the OpenRouter image models this build sees
     attachParentConsole();
     std::vector<orouter::Model> ms;
@@ -5487,7 +5717,8 @@ int main(int, char**) {
   }
   {  // keep the window inside the monitor's work area (scale-to-monitor can make it too big)
     int mx, my, mw, mh, ww, wh;
-    glfwGetMonitorWorkarea(glfwGetPrimaryMonitor(), &mx, &my, &mw, &mh);
+    mx = my = mw = mh = 0;
+    if (GLFWmonitor* mon = glfwGetPrimaryMonitor()) glfwGetMonitorWorkarea(mon, &mx, &my, &mw, &mh);  // none over some remote desktops
     glfwGetWindowSize(a.win, &ww, &wh);
     if (mw > 0 && mh > 0 && (ww > mw * 0.95 || wh > mh * 0.92)) {
       ww = std::min(ww, (int)(mw * 0.9));
@@ -5515,7 +5746,7 @@ int main(int, char**) {
     fprintf(stderr, "shader error: %s\n", err.c_str());
     return 1;
   }
-  a.gpuName = (const char*)glGetString(GL_RENDERER);
+  a.gpuName = glName();
 
   IMGUI_CHECKVERSION();
   ImGui::CreateContext();
@@ -5572,12 +5803,14 @@ int main(int, char**) {
     else glfwWaitEvents();  // idle: no CPU/GPU use until something happens
     if (framesLeft <= 0) framesLeft = 3;
     framesLeft--;
-    if (glfwGetWindowAttrib(a.win, GLFW_ICONIFIED)) {
-      framesLeft = 0;
-      continue;
-    }
+    a.er = EditResult();  // last frame's is already saved; see commitEdit
 
-    if (a.load.active && a.load.done) finishLoad(a);
+    if (a.load.active && a.load.done && a.exp.stage != 1) finishLoad(a);
+    if (!a.openNext.empty() && !a.load.active && a.exp.stage != 1) {
+      std::string next;
+      next.swap(a.openNext);
+      openImage(a, next);
+    }
     a.upd.poll();
     {
       static bool updWasBusy = false;  // hand back the network stack's memory once a check is over
@@ -5597,24 +5830,37 @@ int main(int, char**) {
       std::vector<AgentEvent> fin;
       if (a.agent.watch.poll(glfwGetTime(), fin)) framesLeft = std::max(framesLeft, 1);
       if (!fin.empty()) agentFinished(a, fin);
+      pollAgentEdit(a);
     }
-    if (a.segJob.active && a.segJob.done) finishSegmentation(a);
-    if (a.gen.active && a.gen.done) finishGen(a);
     genPoll(a);
-    if (a.recJob.active && a.recJob.done) finishRecover(a);
-    updateMasks(a);
-    if (a.hasImage && a.layers.sync(a.params, a.R)) a.maskVer++;
-    if (a.hasImage && a.heal.sync(a.params, a.R, a.path)) a.maskVer++;
+    if (a.exp.stage != 1) {  // the export reads masks, layers and patches from the GPU: they wait for it
+      if (a.segJob.active && a.segJob.done) finishSegmentation(a);
+      if (a.gen.active && a.gen.done) {
+        finishGen(a);
+        commitEdit(a);
+      }
+      if (a.recJob.active && a.recJob.done) finishRecover(a);
+      updateMasks(a);
+      if (a.hasImage && a.layers.sync(a.params, a.R)) a.maskVer++;
+      if (a.hasImage && a.heal.sync(a.params, a.R, a.path)) a.maskVer++;
+    }
     {
       std::string he = a.heal.takeError();
       if (!he.empty()) showToast(a, std::string(tr(T_MagicFailed)) + ": " + he);
     }
-    if (!a.drops.empty()) {
-      if (a.mode == 1) a.cull.onDrop(a.drops);
-      else if (a.page == PG_LAYERS && a.hasImage)
-        for (const std::string& d : a.drops) addImageLayer(a, d);
-      else openImage(a, a.drops.front());
-      a.drops.clear();
+    if (!a.drops.empty() && a.exp.stage != 1) {
+      std::vector<std::string> drops;
+      drops.swap(a.drops);
+      if (a.mode == 1) {
+        a.cull.onDrop(drops);
+      } else if (a.page == PG_LAYERS && a.hasImage) {
+        for (const std::string& d : drops) {
+          addImageLayer(a, d);
+          commitEdit(a);
+        }
+      } else {
+        openImage(a, drops.front());
+      }
     }
     {
       CullHost host = cullHost(a);
@@ -5622,10 +5868,16 @@ int main(int, char**) {
       BatchHost bh = batchHost(a);
       a.batch.pump(bh);
       std::string serr;
-      if (a.styles.pump(serr)) showToast(a, std::string(tr(T_Saved)) + ": " + a.styles.sets()[a.styles.selected].name);
+      if (a.styles.pump(serr))
+        showToast(a, std::string(tr(T_Saved)) + ": " +
+                         (a.styles.selected < (int)a.styles.sets().size() ? a.styles.sets()[a.styles.selected].name : std::string()));
       else if (!serr.empty()) showToast(a, serr);
     }
     pumpExport(a);
+    if (glfwGetWindowAttrib(a.win, GLFW_ICONIFIED)) {  // jobs go on while minimised; nothing is drawn
+      framesLeft = a.exp.stage == 1 ? 1 : 0;
+      continue;
+    }
     if (a.exp.stage == 1) framesLeft = std::max(framesLeft, 1);
 
     if (a.pendingTextPct) {
@@ -5678,6 +5930,7 @@ int main(int, char**) {
     glfwSwapBuffers(a.win);
   }
 
+  g_layerWake = nullptr;
   if (a.load.active) a.load.th.join();
   if (a.segJob.th.joinable()) a.segJob.th.join();
   if (a.gen.active || a.orList.active || a.orCheck.active) orouter::cancelAll();  // closes open requests: no wait on the network
@@ -5694,15 +5947,34 @@ int main(int, char**) {
     delete a.aiR;
   }
   if (a.exp.th.joinable()) a.exp.th.join();
-  saveSidecar(a);
-  a.S.maximized = glfwGetWindowAttrib(a.win, GLFW_MAXIMIZED);
-  if (!a.S.maximized) {
+  if (a.exp.stage == 1) {  // closed during an export: finish it instead of leaving no file
+    while (!a.R.exportStep(a.exp.rgb.data())) {}
+    writeImage(a.exp.path, a.exp.rgb.data(), a.exp.w, a.exp.h, a.exp.png, a.exp.quality, a.exp.err);
+  }
+  if (a.agentPending) {  // an agent's edit still waiting for its turn
+    a.agentPending = false;
+    writeSidecar(a.path, a.agentSidecar);
+  } else {
+    saveSidecar(a);
+  }
+  if (a.gen.active && a.gen.done && !a.gen.out.layers.empty())  // arrived as the window closed: it is paid for
+    genAddToClosedPhoto(a.gen.photo, a.gen.out.layers);
+  a.layers.shutdown(a.R);
+  a.heal.clear(a.R);
+  a.styles.shutdown();
+  wipeKey(a.orKey);
+  wipeKey(a.orCheck.key);
+  bool minimised = glfwGetWindowAttrib(a.win, GLFW_ICONIFIED) != 0;  // then the last known size and state stay
+  if (!minimised) a.S.maximized = glfwGetWindowAttrib(a.win, GLFW_MAXIMIZED);
+  if (!minimised && !a.S.maximized) {
     int w, h;
     glfwGetWindowSize(a.win, &w, &h);
     float cx = 1.f, cy = 1.f;
     glfwGetWindowContentScale(a.win, &cx, &cy);
-    a.S.winW = (int)(w / std::max(1.f, cx));
-    a.S.winH = (int)(h / std::max(1.f, cy));
+    if (w >= 200 && h >= 200) {  // a minimised window reports 0 x 0
+      a.S.winW = (int)(w / std::max(1.f, cx));
+      a.S.winH = (int)(h / std::max(1.f, cy));
+    }
   }
   saveSettings(a.S);
   ImGui_ImplOpenGL3_Shutdown();
@@ -5711,5 +5983,6 @@ int main(int, char**) {
   a.R.shutdown();
   glfwDestroyWindow(a.win);
   glfwTerminate();
+  if (a.restartAfter) a.upd.restart(a.hasImage ? a.path : std::string());
   return 0;
 }

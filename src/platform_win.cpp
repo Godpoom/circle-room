@@ -11,8 +11,10 @@
 #include <psapi.h>
 #include <shellapi.h>
 #include <shobjidl.h>
+#include <winioctl.h>
 
 #include <algorithm>
+#include <cstring>
 
 std::wstring utf8ToWide(const std::string& s) {
   if (s.empty()) return std::wstring();
@@ -41,7 +43,12 @@ bool readFileBytes(const std::string& path, std::vector<unsigned char>& out) {
   long long size = _ftelli64(f);
   _fseeki64(f, 0, SEEK_SET);
   if (size < 0) { fclose(f); return false; }
-  out.resize((size_t)size);
+  try {
+    out.resize((size_t)size);
+  } catch (const std::exception&) {  // larger than memory
+    fclose(f);
+    return false;
+  }
   size_t got = size ? fread(out.data(), 1, (size_t)size, f) : 0;
   fclose(f);
   return got == (size_t)size;
@@ -89,6 +96,106 @@ std::vector<std::string> listFiles(const std::string& dir, const char* ext) {
   } while (FindNextFileW(h, &fd));
   FindClose(h);
   return out;
+}
+
+// ---------------------------------------------------------------- untrusted paths
+static bool isSlash(wchar_t c) { return c == L'\\' || c == L'/'; }
+
+static std::wstring fullPath(const std::wstring& p) {
+  DWORD n = GetFullPathNameW(p.c_str(), 0, nullptr, nullptr);
+  if (!n) return std::wstring();
+  std::wstring out(n, L'\0');
+  n = GetFullPathNameW(p.c_str(), n, &out[0], nullptr);
+  out.resize(n);
+  return out;
+}
+
+// Where a symbolic link points, read from the link itself (the target is not opened).
+static std::wstring symlinkTarget(const std::wstring& link, bool& relative) {
+  std::wstring out;
+  HANDLE h = CreateFileW(link.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                         FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return out;
+  std::vector<unsigned char> b(16 * 1024);
+  DWORD got = 0;
+  if (DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, nullptr, 0, b.data(), (DWORD)b.size(), &got, nullptr) && got >= 20) {
+    // REPARSE_DATA_BUFFER: tag, length, reserved, then name offsets / lengths, flags and the names
+    unsigned short off, len;
+    unsigned flags;
+    std::memcpy(&off, &b[8], 2);
+    std::memcpy(&len, &b[10], 2);
+    std::memcpy(&flags, &b[16], 4);
+    if ((size_t)20 + off + len <= got) {
+      out.resize(len / 2);
+      if (!out.empty()) std::memcpy(&out[0], &b[20 + off], out.size() * 2);
+      relative = flags & 1;
+    }
+  }
+  CloseHandle(h);
+  return out;
+}
+
+static bool leadsToNetwork(const std::wstring& path, int depth) {
+  std::wstring full = fullPath(path);
+  if (full.size() < 3 || full[1] != L':' || !isSlash(full[2]) || depth > 8) return true;
+  for (size_t i = 3; i <= full.size(); i++) {
+    if (i < full.size() && !isSlash(full[i])) continue;
+    std::wstring part = full.substr(0, i), rest = full.substr(i);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(part.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) continue;
+    FindClose(h);
+    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || fd.dwReserved0 != IO_REPARSE_TAG_SYMLINK) continue;
+    bool rel = false;
+    std::wstring t = symlinkTarget(part, rel);
+    if (t.empty()) return true;
+    if (t.compare(0, 4, L"\\??\\") == 0) t.erase(0, 4);
+    if (_wcsnicmp(t.c_str(), L"UNC\\", 4) == 0 || (t.size() > 1 && isSlash(t[0]) && isSlash(t[1]))) return true;
+    if (rel) t = part.substr(0, part.find_last_of(L"\\/")) + L"\\" + t;
+    return leadsToNetwork(t + rest, depth + 1);
+  }
+  return false;
+}
+
+bool networkOrDevicePath(const std::string& path) {
+  if (path.empty() || path.find('\0') != std::string::npos) return true;
+  std::wstring w = utf8ToWide(path);
+  if (w.size() > 1 && isSlash(w[0]) && isSlash(w[1])) return true;
+  return leadsToNetwork(w, 0);
+}
+
+bool reservedFileName(const std::string& name) {
+  std::string s = name.substr(0, name.find('.'));
+  while (!s.empty() && s.back() == ' ') s.pop_back();
+  for (char& c : s) c = (char)toupper((unsigned char)c);
+  for (const char* r : {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"})
+    if (s == r) return true;
+  if (s.compare(0, 3, "COM") != 0 && s.compare(0, 3, "LPT") != 0) return false;
+  std::string d = s.substr(3);
+  return (d.size() == 1 && d[0] >= '0' && d[0] <= '9') || d == "\xC2\xB9" || d == "\xC2\xB2" || d == "\xC2\xB3";
+}
+
+std::string safeFileStem(const std::string& name, const char* fallback) {
+  std::string s = name;
+  for (char& c : s)
+    if ((unsigned char)c < 32 || strchr("\\/:*?\"<>|", c)) c = '_';
+  utf8Cut(s, 120);
+  while (!s.empty() && (s.back() == '.' || s.back() == ' ')) s.pop_back();
+  if (s.empty()) s = fallback;
+  if (reservedFileName(s)) s.insert(0, "_");
+  return s;
+}
+
+void utf8Cut(std::string& s, size_t n) {
+  if (s.size() <= n) return;
+  while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80) n--;
+  s.resize(n);
+}
+
+std::string windowsDir() {
+  wchar_t buf[MAX_PATH];
+  UINT n = GetSystemWindowsDirectoryW(buf, MAX_PATH);
+  return n > 0 && n < MAX_PATH ? wideToUtf8(buf) : std::string("C:\\Windows");
 }
 
 // The folder of the real exe file. Started through a symbolic link (winget's portable install puts
@@ -139,7 +246,7 @@ std::string openImageDialog(void* hwnd, const std::string& initialDir) {
   OPENFILENAMEW ofn = {};
   ofn.lStructSize = sizeof(ofn);
   ofn.hwndOwner = (HWND)hwnd;
-  ofn.lpstrFilter = L"Images and camera RAW\0*.jpg;*.jpeg;*.png;*.bmp;*.tga;*.psd;*.gif;*.3fr;*.arw;*.cr2;*.cr3;*.crw;*.dcr;*.dng;*.erf;*.fff;*.iiq;*.kdc;*.mef;*.mos;*.mrw;*.nef;*.nrw;*.orf;*.pef;*.raf;*.rw2;*.rwl;*.sr2;*.srf;*.srw;*.x3f\0Camera RAW\0*.3fr;*.arw;*.cr2;*.cr3;*.crw;*.dcr;*.dng;*.erf;*.fff;*.iiq;*.kdc;*.mef;*.mos;*.mrw;*.nef;*.nrw;*.orf;*.pef;*.raf;*.rw2;*.rwl;*.sr2;*.srf;*.srw;*.x3f\0All files\0*.*\0";
+  ofn.lpstrFilter = L"Images and camera RAW\0*.jpg;*.jpeg;*.png;*.bmp;*.tga;*.psd;*.3fr;*.arw;*.cr2;*.cr3;*.crw;*.dcr;*.dng;*.erf;*.fff;*.iiq;*.kdc;*.mef;*.mos;*.mrw;*.nef;*.nrw;*.orf;*.pef;*.raf;*.rw2;*.rwl;*.sr2;*.srf;*.srw;*.x3f\0Camera RAW\0*.3fr;*.arw;*.cr2;*.cr3;*.crw;*.dcr;*.dng;*.erf;*.fff;*.iiq;*.kdc;*.mef;*.mos;*.mrw;*.nef;*.nrw;*.orf;*.pef;*.raf;*.rw2;*.rwl;*.sr2;*.srf;*.srw;*.x3f\0All files\0*.*\0";
   ofn.lpstrFile = file;
   ofn.nMaxFile = (DWORD)(sizeof(file) / sizeof(file[0]));
   ofn.lpstrInitialDir = dir.empty() ? nullptr : dir.c_str();
@@ -324,10 +431,13 @@ std::string pickFolderDialog(void* hwnd, const std::string& initialDir) {
   return result;
 }
 
-void hardenDllSearch() { SetDllDirectoryW(L""); }
+void hardenDllSearch() {
+  SetDllDirectoryW(L"");
+  SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS);  // ai\\ is loaded by full path
+}
 
 void* getProcAddressU(const char* dll, const char* fn) {
   HMODULE h = GetModuleHandleA(dll);
-  if (!h) h = LoadLibraryA(dll);
+  if (!h) h = LoadLibraryExA(dll, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);  // Windows' own DLLs only
   return h ? (void*)GetProcAddress(h, fn) : nullptr;
 }

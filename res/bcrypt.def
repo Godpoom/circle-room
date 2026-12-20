@@ -1,0 +1,9 @@
+; Delay-loaded, see CMakeLists.txt. A newly used function must be added here.
+LIBRARY bcrypt.dll
+EXPORTS
+  BCryptOpenAlgorithmProvider
+  BCryptCloseAlgorithmProvider
+  BCryptCreateHash
+  BCryptDestroyHash
+  BCryptHashData
+  BCryptFinishHash

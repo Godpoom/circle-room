@@ -1,0 +1,15 @@
+; Delay-loaded, see CMakeLists.txt. A newly used function must be added here.
+LIBRARY WINHTTP.dll
+EXPORTS
+  WinHttpCloseHandle
+  WinHttpConnect
+  WinHttpCrackUrl
+  WinHttpOpen
+  WinHttpOpenRequest
+  WinHttpQueryHeaders
+  WinHttpReadData
+  WinHttpReceiveResponse
+  WinHttpSendRequest
+  WinHttpSetOption
+  WinHttpSetStatusCallback
+  WinHttpSetTimeouts

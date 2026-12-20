@@ -104,7 +104,10 @@ constexpr const char* kLookExt = ".plook";        // saved looks (user presets)
 constexpr const char* kLegacyLookExt = ".lrp";
 std::string sidecarPath(const std::string& photo);
 bool readSidecar(const std::string& photo, std::string& text);
-void writeSidecar(const std::string& photo, const std::string& text);  // empty text removes it
+bool writeSidecar(const std::string& photo, const std::string& text);  // empty text removes it; false = not saved
+// The brush-stroke / magic-eraser lines of a sidecar. serializeParams writes only values, so
+// whoever rewrites a sidecar without the editor's stores must put these back.
+std::string sidecarStrokeLines(const std::string& sidecar);
 
 std::string serializeParams(const EditParams& p, bool includeGeometry);
 // Applies only the keys present in text on top of p.

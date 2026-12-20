@@ -7,7 +7,11 @@
 #include <vector>
 
 // Serves until stdin closes. Needs a current OpenGL 3.3 context (a hidden window).
-int mcpServe(std::string& err);
+// roots ("--root <folder>", repeatable): when given, tools only open and write files inside these
+// folders. Without any, every local path works but network shares (\\server\...) are refused.
+int mcpServe(std::string& err, const std::vector<std::string>& roots = {});
+// The check behind it, for one path argument.
+bool mcpPathAllowed(const std::string& path, const std::vector<std::string>& roots, std::string& why);
 
 // Ready-to-paste setup for each AI app, with this exe's path filled in (the "Connect AI" dialog).
 struct McpClient {

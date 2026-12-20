@@ -1,12 +1,12 @@
 {
-    "version": "1.3.5",
+    "version": "1.3.6",
     "description": "Free, light photo editor for Windows with on-device AI and an MCP server for AI agents.",
     "homepage": "https://godpoom.github.io/circle-room/",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/Godpoom/circle-room/releases/download/v1.3.5/CircleRoom_Portable.zip",
-            "hash": "5df519b5341c395a6fd48ed6a284ee3f0ed4b61f27029e79fa6b44a94323beed"
+            "url": "https://github.com/Godpoom/circle-room/releases/download/v1.3.6/CircleRoom_Portable.zip",
+            "hash": "165306f6dfede14517fa7dbbee7adb1039fcd2b7881b5a55bf0c0606d15755c7"
         }
     },
     "extract_dir": "CircleRoom",

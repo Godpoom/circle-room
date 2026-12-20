@@ -13,10 +13,14 @@
 #define STBI_NO_HDR
 #define STBI_NO_PIC
 #define STBI_NO_PNM
+#define STBI_NO_GIF  // CVE-2026-5185 / CVE-2026-5186: unfixed memory bugs in stb's GIF reader
 #define STBI_MAX_DIMENSIONS (1 << 17)  // 131072 px per side; stb also rejects w*h*bpp beyond 2 GB
 #include "stb_image.h"
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
+
+// Set once before main(): exports and thumbnails are written from several threads.
+[[maybe_unused]] static const int g_pngLevel = (stbi_write_png_compression_level = 6);
 
 // Reads the EXIF orientation tag (0x0112) from a JPEG's APP1 segment.
 static int exifOrientation(const uint8_t* d, size_t n) {
@@ -72,7 +76,20 @@ static bool checkImage(const unsigned char* d, size_t n, uint64_t maxPixels, std
     err = "image dimensions out of range";
     return false;
   }
+  // No real photo packs this many pixels into a byte: refuse before asking for gigabytes.
+  uint64_t px = (uint64_t)w * (uint64_t)h;
+  if (px > (16u << 20) && px / n > 20000) {
+    err = "image data incomplete";
+    return false;
+  }
   return true;
+}
+
+// stb_image_write counts in int: the filtered PNG data and JPEG's 16-bit size fields must fit.
+static bool writableSize(int w, int h, int comp, bool png) {
+  if (w <= 0 || h <= 0) return false;
+  if (!png) return w <= 65535 && h <= 65535;
+  return ((uint64_t)w * comp + 1) * (uint64_t)h <= (uint64_t)INT_MAX;
 }
 
 template <class T>
@@ -155,16 +172,16 @@ static bool finishPart(const std::string& part, const std::string& path, bool ok
 }
 
 bool writeImage(const std::string& path, const uint8_t* rgb, int w, int h, bool png, int quality, std::string& err) {
-  if (w <= 0 || h <= 0 || (uint64_t)w * 3 > (uint64_t)INT_MAX) { err = "image size out of range"; return false; }
+  if (!writableSize(w, h, 3, png)) { err = png ? "too large for PNG here; export smaller" : "JPEG allows up to 65535 px per side"; return false; }
   std::string part = path + ".part";
   FILE* f = ufopen(part, "wb");
   if (!f) { err = "cannot create file"; return false; }
-  int ok;
-  if (png) {
-    stbi_write_png_compression_level = 6;
-    ok = stbi_write_png_to_func(writeToFile, f, w, h, 3, rgb, w * 3);
-  } else {
-    ok = stbi_write_jpg_to_func(writeToFile, f, w, h, 3, rgb, quality);
+  int ok = 0;
+  try {
+    ok = png ? stbi_write_png_to_func(writeToFile, f, w, h, 3, rgb, w * 3)
+             : stbi_write_jpg_to_func(writeToFile, f, w, h, 3, rgb, quality);
+  } catch (const std::bad_alloc&) {
+    err = "not enough memory";
   }
   bool closed = !ferror(f);  // the write callback cannot report a full disk itself
   closed = (fclose(f) == 0) && closed;
@@ -178,6 +195,7 @@ static void appendToVector(void* ctx, void* data, int size) {
 
 bool encodeJpegMem(const uint8_t* rgb, int w, int h, int quality, std::vector<uint8_t>& out) {
   out.clear();
+  if (!writableSize(w, h, 3, false)) return false;
   return stbi_write_jpg_to_func(appendToVector, &out, w, h, 3, rgb, quality) != 0;
 }
 
@@ -198,12 +216,16 @@ bool decodeRgbMem(const uint8_t* data, size_t size, std::vector<uint8_t>& rgb, i
 }
 
 bool writePngRgba(const std::string& path, const uint8_t* rgba, int w, int h, std::string& err) {
-  if (w <= 0 || h <= 0 || (uint64_t)w * 4 > (uint64_t)INT_MAX) { err = "image size out of range"; return false; }
+  if (!writableSize(w, h, 4, true)) { err = "image size out of range"; return false; }
   std::string part = path + ".part";
   FILE* f = ufopen(part, "wb");
   if (!f) { err = "cannot create file"; return false; }
-  stbi_write_png_compression_level = 6;
-  int ok = stbi_write_png_to_func(writeToFile, f, w, h, 4, rgba, w * 4);
+  int ok = 0;
+  try {
+    ok = stbi_write_png_to_func(writeToFile, f, w, h, 4, rgba, w * 4);
+  } catch (const std::bad_alloc&) {
+    err = "not enough memory";
+  }
   bool closed = !ferror(f);  // the write callback cannot report a full disk itself
   closed = (fclose(f) == 0) && closed;
   return finishPart(part, path, ok && closed, err);

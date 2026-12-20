@@ -259,6 +259,7 @@ bool uiSlider(EditResult& r, int key, const char* id, float* v, float vmin, floa
 
   ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + th + 1.f * s));
   float knob = 5.f * s;
+  if (vmax == vmin) vmax = vmin + 1e-3f;
   ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 2.f * s));
   ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, knob * 2.f);
   ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.f);
@@ -268,14 +269,14 @@ bool uiSlider(EditResult& r, int key, const char* id, float* v, float vmin, floa
   ImGui::PushStyleColor(ImGuiCol_SliderGrab, IM_COL32(0, 0, 0, 0));
   ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, IM_COL32(0, 0, 0, 0));
   ImGui::SetNextItemWidth(w);
-  bool ch = ImGui::SliderFloat("##v", v, vmin, vmax, "", ImGuiSliderFlags_NoRoundToFormat);
+  bool ch = ImGui::SliderFloat("##v", v, vmin, vmax, "", ImGuiSliderFlags_NoRoundToFormat | ImGuiSliderFlags_AlwaysClamp);
   ImGui::PopStyleColor(5);
   ImGui::PopStyleVar(3);
   bool hov = ImGui::IsItemHovered(), act = ImGui::IsItemActive();
   ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
   if (ch) {
     float step = std::strstr(fmt, ".2f") ? 0.01f : (std::strstr(fmt, ".1f") ? 0.1f : 1.f);
-    *v = std::round(*v / step) * step;
+    *v = std::isfinite(*v) ? std::clamp(std::round(*v / step) * step, std::min(vmin, vmax), std::max(vmin, vmax)) : def;
     if (*v == 0.f) *v = 0.f;  // no "-0"
     r.changed = true;
   }
@@ -467,7 +468,7 @@ void uiToneCurve(EditParams& p, EditResult& r, PanelState& s, const unsigned his
   Curve& c = p.curve[s.curveChannel];
   ImGui::Dummy(ImVec2(0, 2.f * scale));
 
-  float size = ImGui::GetContentRegionAvail().x;
+  float size = std::max(16.f, ImGui::GetContentRegionAvail().x);
   ImVec2 p0 = ImGui::GetCursorScreenPos(), p1(p0.x + size, p0.y + size);
   ImGui::InvisibleButton("##curve", ImVec2(size, size), ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
   bool hovered = ImGui::IsItemHovered(), active = ImGui::IsItemActive();
@@ -517,7 +518,8 @@ void uiToneCurve(EditParams& p, EditResult& r, PanelState& s, const unsigned his
   if (active && s.curveDrag >= 0 && s.curveDrag < c.n && ImGui::IsMouseDown(0)) {
     int i = s.curveDrag;
     float lo = i == 0 ? 0.f : c.p[i - 1].x + 0.01f, hi = i == c.n - 1 ? 1.f : c.p[i + 1].x - 0.01f;
-    float nx = std::clamp(mxn, lo, std::max(lo, hi)), ny = myn;
+    // Neighbours closer than 0.02 leave no room: move up and down only, so the order stays.
+    float nx = lo <= hi ? std::clamp(mxn, lo, hi) : c.p[i].x, ny = myn;
     if (nx != c.p[i].x || ny != c.p[i].y) {
       c.p[i] = {nx, ny};
       r.changed = true;
@@ -579,6 +581,7 @@ void uiColorMixer(EditParams& p, EditResult& r, PanelState& s, bool reset) {
 }
 
 static void colorWheel(EditResult& r, GradeWheel& g, float rad, int key) {
+  rad = std::max(rad, 8.f);
   ImVec2 p0 = ImGui::GetCursorScreenPos();
   ImGui::InvisibleButton("##wheel", ImVec2(rad * 2, rad * 2));
   ImVec2 c(p0.x + rad, p0.y + rad);

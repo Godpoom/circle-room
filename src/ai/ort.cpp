@@ -270,11 +270,16 @@ bool Model::runEx(const std::vector<Input>& ins, const std::vector<std::string>&
                err);
   for (OrtValue* v : values) g_api->ReleaseValue(v);
   outs.assign(names.size(), Tensor());
+  // Any step that fails turns `ok` off, so a caller never sees a tensor whose data does not match its shape.
   for (size_t i = 0; i < res.size(); i++) {
-    if (!res[i]) continue;
+    if (!res[i]) {
+      if (ok) err = "the model returned no data";
+      ok = false;
+      continue;
+    }
+    OrtTensorTypeAndShapeInfo* info = nullptr;
+    if (ok) ok = check(g_api->GetTensorTypeAndShape(res[i], &info), err) && info;
     if (ok) {
-      OrtTensorTypeAndShapeInfo* info = nullptr;
-      ignoreStatus(g_api->GetTensorTypeAndShape(res[i], &info));
       size_t nd = 0, elems = 0;
       ONNXTensorElementDataType et = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
       ignoreStatus(g_api->GetDimensionsCount(info, &nd));
@@ -285,6 +290,14 @@ bool Model::runEx(const std::vector<Input>& ins, const std::vector<std::string>&
       g_api->ReleaseTensorTypeAndShapeInfo(info);
       void* p = nullptr;
       ignoreStatus(g_api->GetTensorMutableData(res[i], &p));
+      bool known = et == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 || et == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 ||
+                   et == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+      if (!p || !elems || elems > (1u << 29) || !known) {
+        err = "unexpected model output";
+        ok = false;
+        g_api->ReleaseValue(res[i]);
+        continue;
+      }
       outs[i].data.resize(elems);
       if (et == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16)
         for (size_t k = 0; k < elems; k++) outs[i].data[k] = fromHalf(((const uint16_t*)p)[k]);

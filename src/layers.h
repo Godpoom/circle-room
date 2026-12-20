@@ -57,6 +57,7 @@ class LayerStore {
   // Returns true when anything on the GPU changed.
   bool sync(const EditParams& p, Renderer& R, bool wait = false);
   void clear(Renderer& R);  // another photo was opened
+  void shutdown(Renderer& R);  // on exit: also waits for every worker
   LayerAsset* asset(int id);
   bool busy(const EditParams& p);
   int nextId(const EditParams& p) const;

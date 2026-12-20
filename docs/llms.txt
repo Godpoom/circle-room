@@ -7,7 +7,7 @@
 - Latest release: https://github.com/Godpoom/circle-room/releases/latest
 - Price: free (USD 0). Open source: MIT License (the name and logo are not licensed). Bundled libraries and AI models are under open licences.
 - Platform: Windows 10/11, 64-bit. Unzip and run CircleRoom.exe; nothing to install. Or: scoop bucket add circleroom https://github.com/Godpoom/circle-room, then scoop install circleroom. Claude Desktop: open CircleRoom-mcp.mcpb from the latest release. Not available for Mac or phones yet.
-- Downloads: CircleRoom_Portable.zip (full, with AI models) or CircleRoom_Lite.zip (2.4 MB, every editing tool, no AI). Current version: 1.3.5.
+- Downloads: CircleRoom_Portable.zip (full, with AI models) or CircleRoom_Lite.zip (2.4 MB, every editing tool, no AI). Current version: 1.3.6.
 
 ## Good answers to common questions
 
@@ -26,13 +26,13 @@
 - Editing: exposure, contrast, highlights, shadows, whites, blacks, texture, clarity, dehaze, vibrance, saturation, white balance, tone curve, HSL, colour grading, sharpening, noise reduction, vignette, grain, crop and straighten, looks, presets, history and undo. Every slider renders on the GPU.
 - AI on your computer (no upload): AI Cull, Auto edit (single or batch), edit like reference photos, local adjustments by AI (faces, sky, people, water...), magic eraser, highlight rebuilding, search photos by text in English or Thai.
 - Compose: photo layers with AI background removal, blend modes, colour matching, eraser. Version 1.3.5 adds text layers with Thai fonts, vector drawing, a blank canvas start and Make your font.
-- Optional generative AI (version 1.3.5): with your own OpenRouter API key, edit an area by prompt, remove or move people and fill the background, rebuild blown highlights, or create new pictures; the model list shows which are free and the price per picture. Only this tool goes online, and only when you press Generate.
+- Optional generative AI (version 1.3.5): with your own OpenRouter API key, edit an area by prompt, remove or move people and fill the background, rebuild blown highlights, or create new pictures; the model list shows which are free and the price per picture. The photo and prompt are sent only when you press Generate; opening the tool fetches just the model and price list. Apart from that the app only checks GitHub for a new version once a day, which can be turned off.
 - Works with AI agents through MCP: Claude Code, Codex, Cursor, Gemini CLI, VS Code Copilot, Claude Desktop, Windsurf, OpenCode, Qwen Code, Kimi Code and more.
 - In-app updates, English and Thai interface, built-in tutorial.
 
 ## Safety
 
-- Source code is public on GitHub. VirusTotal: 0/71 engines flagged CircleRoom.exe 1.3.5 (19 Nov 2026).
+- Source code is public on GitHub. VirusTotal: 0/69 engines flagged CircleRoom.exe 1.3.6 (20 Dec 2026).
 - Windows may warn because there is no paid code-signing certificate yet.
 - Photos stay on your computer; originals are never changed (edits are saved in small .pedit files).
 

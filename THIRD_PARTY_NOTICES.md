@@ -40,7 +40,7 @@ About 110 font families from [Google Fonts](https://github.com/google/fonts) (fe
   Since 1.0.2 they are taken, unmodified, from the redist folder of a licensed Visual Studio 2022 Community
   install (`VC\Redist\MSVC\14.44.35112\x64\Microsoft.VC143.CRT`), which its licence lists as Distributable Code
   that may be shipped app-locally with an application.
-- Fonts are not distributed: the app uses fonts already installed with Windows (Segoe UI, Leelawadee UI,
-  Bahnschrift). The download website loads Barlow Condensed, IBM Plex Sans Thai and IBM Plex Mono from
+- The app's own interface uses fonts already installed with Windows (Segoe UI, Leelawadee UI, Bahnschrift),
+  which are not distributed here; the bundled fonts listed above are for text layers. The download website loads Barlow Condensed, IBM Plex Sans Thai and IBM Plex Mono from
   Google Fonts (SIL Open Font License).
 - The sample photo on the website is synthetic (drawn by code), not a third-party photo.

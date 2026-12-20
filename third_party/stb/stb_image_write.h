@@ -825,14 +825,19 @@ STBIWDEF int stbi_write_hdr(char const *filename, int x, int y, int comp, const 
 
 static void *stbiw__sbgrowf(void **arr, int increment, int itemsize)
 {
-   int m = *arr ? 2*stbiw__sbm(*arr)+increment : increment+1;
-   void *p = STBIW_REALLOC_SIZED(*arr ? stbiw__sbraw(*arr) : 0, *arr ? (stbiw__sbm(*arr)*itemsize + sizeof(int)*2) : 0, itemsize * m + sizeof(int)*2);
-   STBIW_ASSERT(p);
-   if (p) {
-      if (!*arr) ((int *) p)[1] = 0;
-      *arr = (void *) ((int *) p + 2);
-      stbiw__sbm(*arr) = m;
-   }
+   // Circle Room change: upstream wrote past the buffer when memory ran out (only an assert, gone in
+   // release builds). Built as C++ here: the callers in image_io.cpp catch this.
+   long long want = *arr ? 2LL*stbiw__sbm(*arr)+increment : increment+1LL;
+   void *p;
+   int m;
+   if (want > 2147483647LL) want = 2147483647LL;
+   m = (int) want;
+   if (*arr && m <= stbiw__sbn(*arr) + increment) throw std::bad_alloc();
+   p = STBIW_REALLOC_SIZED(*arr ? stbiw__sbraw(*arr) : 0, *arr ? ((size_t)stbiw__sbm(*arr)*itemsize + sizeof(int)*2) : 0, (size_t)itemsize * m + sizeof(int)*2);
+   if (!p) throw std::bad_alloc();
+   if (!*arr) ((int *) p)[1] = 0;
+   *arr = (void *) ((int *) p + 2);
+   stbiw__sbm(*arr) = m;
    return *arr;
 }
 
@@ -1178,8 +1183,8 @@ STBIWDEF unsigned char *stbi_write_png_to_mem(const unsigned char *pixels, int s
    if (!zlib) return 0;
 
    // each tag requires 12 bytes of overhead
-   out = (unsigned char *) STBIW_MALLOC(8 + 12+13 + 12+zlen + 12);
-   if (!out) return 0;
+   out = (unsigned char *) STBIW_MALLOC(8 + 12+13 + 12+(size_t)zlen + 12);
+   if (!out) { STBIW_FREE(zlib); return 0; }
    *out_len = 8 + 12+13 + 12+zlen + 12;
 
    o=out;

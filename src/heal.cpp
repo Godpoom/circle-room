@@ -298,6 +298,7 @@ std::string HealStore::takeError() {
 void HealStore::add(EditParams& p, Renderer& R, HealStroke s) {
   int keep = std::clamp(p.heals, 0, (int)strokes_.size());
   if (keep >= kMaxHeals || !cleanStroke(s.pts, s.radius, 0.f, 1.f, 0.5f, kMaxStrokePoints)) return;
+  if (strokeCost(s.pts, s.radius, 0.3f) > kMaxStrokeCost) return;  // the same limit as for strokes from a file
   if ((int)strokes_.size() > keep) {
     strokes_.resize(keep);
     patches_.resize(keep);

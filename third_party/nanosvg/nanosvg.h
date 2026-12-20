@@ -473,7 +473,17 @@ typedef struct NSVGparser
 	char pathFlag;
 	char defsFlag;
 	char styleFlag;
+	/* Circle Room change: work limits for hostile files. */
+	long long styleWork;
+	size_t styleBytes;
+	int nshapes;
 } NSVGparser;
+
+#define NSVG_MAX_STYLE_WORK  20000000LL	/* selector comparisons + applied style bytes */
+#define NSVG_MAX_STYLE_BYTES ((size_t)8 << 20)
+#define NSVG_MAX_STOPS       1024
+#define NSVG_MAX_SHAPES      50000
+#define NSVG_MAX_POINTS      8000000
 
 static void nsvg__xformIdentity(float* t)
 {
@@ -534,8 +544,8 @@ static void nsvg__xformMultiply(float* t, float* s)
 static void nsvg__xformInverse(float* inv, float* t)
 {
 	double invdet, det = (double)t[0] * t[3] - (double)t[2] * t[1];
-	if (det > -1e-6 && det < 1e-6) {
-		nsvg__xformIdentity(t);
+	if (!(det <= -1e-6 || det >= 1e-6) || !isfinite(det)) {	/* Circle Room change: upstream wrote to t, leaving inv unset */
+		nsvg__xformIdentity(inv);
 		return;
 	}
 	invdet = 1.0 / det;
@@ -732,9 +742,13 @@ static void nsvg__resetPath(NSVGparser* p)
 static void nsvg__addPoint(NSVGparser* p, float x, float y)
 {
 	if (p->npts+1 > p->cpts) {
-		p->cpts = p->cpts ? p->cpts*2 : 8;
-		p->pts = (float*)realloc(p->pts, p->cpts*2*sizeof(float));
-		if (!p->pts) return;
+		int ncap = p->cpts ? p->cpts*2 : 8;
+		float* np;
+		if (ncap > NSVG_MAX_POINTS*2) return;
+		np = (float*)realloc(p->pts, (size_t)ncap*2*sizeof(float));
+		if (!np) return;	/* the old block stays valid */
+		p->pts = np;
+		p->cpts = ncap;
 	}
 	p->pts[p->npts*2+0] = x;
 	p->pts[p->npts*2+1] = y;
@@ -930,8 +944,8 @@ static NSVGgradient* nsvg__createGradient(NSVGparser* p, const char* id, const f
 		grad->xform[0] = r; grad->xform[1] = 0;
 		grad->xform[2] = 0; grad->xform[3] = r;
 		grad->xform[4] = cx; grad->xform[5] = cy;
-		grad->fx = fx / r;
-		grad->fy = fy / r;
+		grad->fx = r != 0.0f ? fx / r : 0.0f;
+		grad->fy = r != 0.0f ? fy / r : 0.0f;
 	}
 
 	nsvg__xformMultiply(grad->xform, data->xform);
@@ -993,6 +1007,8 @@ static void nsvg__addShape(NSVGparser* p)
 
 	if (p->plist == NULL)
 		return;
+	if (++p->nshapes > NSVG_MAX_SHAPES)
+		return;	/* the paths stay in p->plist and are freed with the parser */
 
 	shape = (NSVGshape*)malloc(sizeof(NSVGshape));
 	if (shape == NULL) goto error;
@@ -1180,9 +1196,12 @@ static double nsvg__atof(const char* s)
 		cur++; // skip 'E'
 		expPart = strtol(cur, &end, 10); // Parse digit sequence with sign
 		if (cur != end) {
+			if (expPart > 40) expPart = 40;	// Circle Room change: "0e400" was 0 * inf = NaN
+			if (expPart < -60) expPart = -60;
 			res *= pow(10.0, (double)expPart);
 		}
 	}
+	if (!(res < 1e12)) res = 1e12;	// no infinities further down
 
 	return res * sign;
 }
@@ -1609,7 +1628,7 @@ static int nsvg__parseTransformArgs(const char* str, float* args, int maxNa, int
 
 static int nsvg__parseMatrix(float* xform, const char* str)
 {
-	float t[6];
+	float t[6] = {1, 0, 0, 1, 0, 0};
 	int na = 0;
 	int len = nsvg__parseTransformArgs(str, t, 6, &na);
 	if (na != 6) return len;
@@ -1619,10 +1638,11 @@ static int nsvg__parseMatrix(float* xform, const char* str)
 
 static int nsvg__parseTranslate(float* xform, const char* str)
 {
-	float args[2];
+	float args[2] = {0, 0};
 	float t[6];
 	int na = 0;
 	int len = nsvg__parseTransformArgs(str, args, 2, &na);
+	if (na == 0) return len;
 	if (na == 1) args[1] = 0.0;
 
 	nsvg__xformSetTranslation(t, args[0], args[1]);
@@ -1632,10 +1652,11 @@ static int nsvg__parseTranslate(float* xform, const char* str)
 
 static int nsvg__parseScale(float* xform, const char* str)
 {
-	float args[2];
+	float args[2] = {1, 1};
 	int na = 0;
 	float t[6];
 	int len = nsvg__parseTransformArgs(str, args, 2, &na);
+	if (na == 0) return len;
 	if (na == 1) args[1] = args[0];
 	nsvg__xformSetScale(t, args[0], args[1]);
 	memcpy(xform, t, sizeof(float)*6);
@@ -1644,7 +1665,7 @@ static int nsvg__parseScale(float* xform, const char* str)
 
 static int nsvg__parseSkewX(float* xform, const char* str)
 {
-	float args[1];
+	float args[1] = {0};
 	int na = 0;
 	float t[6];
 	int len = nsvg__parseTransformArgs(str, args, 1, &na);
@@ -1655,7 +1676,7 @@ static int nsvg__parseSkewX(float* xform, const char* str)
 
 static int nsvg__parseSkewY(float* xform, const char* str)
 {
-	float args[1];
+	float args[1] = {0};
 	int na = 0;
 	float t[6];
 	int len = nsvg__parseTransformArgs(str, args, 1, &na);
@@ -1666,7 +1687,7 @@ static int nsvg__parseSkewY(float* xform, const char* str)
 
 static int nsvg__parseRotate(float* xform, const char* str)
 {
-	float args[3];
+	float args[3] = {0, 0, 0};
 	int na = 0;
 	float m[6];
 	float t[6];
@@ -1700,6 +1721,7 @@ static void nsvg__parseTransform(float* xform, const char* str)
 	nsvg__xformIdentity(xform);
 	while (*str)
 	{
+		nsvg__xformIdentity(t);	// Circle Room change: a malformed transform leaves t untouched
 		if (strncmp(str, "matrix", 6) == 0)
 			len = nsvg__parseMatrix(t, str);
 		else if (strncmp(str, "translate", 9) == 0)
@@ -1857,7 +1879,9 @@ static void nsvg__applyClassStyles(NSVGparser* p, const char* value)
 		classLen = (size_t)(cur - classStart);
 
 		for (style = p->styles; style != NULL; style = style->next) {
+			if (++p->styleWork > NSVG_MAX_STYLE_WORK) return;
 			if (strncmp(style->className, classStart, classLen) == 0 && style->className[classLen] == '\0') {
+				p->styleWork += (long long)strlen(style->propertiesText);
 				nsvg__parseStyle(p, style->propertiesText);
 			}
 		}
@@ -1942,28 +1966,30 @@ static int nsvg__parseAttr(NSVGparser* p, const char* name, const char* value)
 	return 1;
 }
 
+/* Circle Room change: [start, end) with an exclusive end throughout (upstream read past the string
+   when the last declaration had no ';'), and "class" / "style" are not CSS properties: accepting them
+   here let a style refer to itself and recurse until the stack overflowed. */
 static int nsvg__parseNameValue(NSVGparser* p, const char* start, const char* end)
 {
-	const char* str;
+	const char* colon = start;
+	const char* nameEnd;
 	const char* val;
 	char name[512];
 	char value[512];
 	int n;
 
-	str = start;
-	while (str < end && *str != ':') ++str;
+	while (colon < end && *colon != ':') ++colon;
+	if (colon == end) return 0;
 
-	val = str;
-
-	// Right Trim
-	while (str > start &&  (*str == ':' || nsvg__isspace(*str))) --str;
-	++str;
-
-	n = (int)(str - start);
-	if (n > 511) n = 511;
-	if (n) memcpy(name, start, n);
+	nameEnd = colon;
+	while (nameEnd > start && nsvg__isspace(nameEnd[-1])) --nameEnd;
+	n = (int)(nameEnd - start);
+	if (n <= 0 || n > 511) return 0;
+	memcpy(name, start, n);
 	name[n] = 0;
+	if (strcmp(name, "class") == 0 || strcmp(name, "style") == 0) return 0;
 
+	val = colon + 1;
 	while (val < end && (*val == ':' || nsvg__isspace(*val))) ++val;
 
 	n = (int)(end - val);
@@ -1987,10 +2013,9 @@ static void nsvg__parseStyle(NSVGparser* p, const char* str)
 		end = str;
 
 		// Right Trim
-		while (end > start &&  (*end == ';' || nsvg__isspace(*end))) --end;
-		++end;
+		while (end > start && nsvg__isspace(end[-1])) --end;
 
-		nsvg__parseNameValue(p, start, end);
+		if (end > start) nsvg__parseNameValue(p, start, end);
 		if (*str) ++str;
 	}
 }
@@ -2789,8 +2814,10 @@ static void nsvg__parseGradient(NSVGparser* p, const char** attr, signed char ty
 					grad->spread = NSVG_SPREAD_REPEAT;
 			} else if (strcmp(attr[i], "xlink:href") == 0) {
 				const char *href = attr[i+1];
-				strncpy(grad->ref, href+1, 62);
-				grad->ref[62] = '\0';
+				if (href[0] == '#') {	// Circle Room change: an empty href was read past its end
+					strncpy(grad->ref, href+1, 62);
+					grad->ref[62] = '\0';
+				}
 			}
 		}
 	}
@@ -2818,9 +2845,11 @@ static void nsvg__parseGradientStop(NSVGparser* p, const char** attr)
 	grad = p->gradients;
 	if (grad == NULL) return;
 
+	if (grad->nstops >= NSVG_MAX_STOPS) return;
+	stop = (NSVGgradientStop*)realloc(grad->stops, sizeof(NSVGgradientStop)*(grad->nstops+1));
+	if (stop == NULL) return;
+	grad->stops = stop;
 	grad->nstops++;
-	grad->stops = (NSVGgradientStop*)realloc(grad->stops, sizeof(NSVGgradientStop)*grad->nstops);
-	if (grad->stops == NULL) return;
 
 	// Insert
 	idx = grad->nstops-1;
@@ -3002,7 +3031,9 @@ static void nsvg__content(void* ud, const char* s)
 		// 3) Allocate propertiesText for each pending style. Commit successful ones to
 		//    p->styles (head-insertion); free any whose allocation fails.
 		for (i = 0; i < nstyles; i++) {
-			styles[i]->propertiesText = nsvg__strndup(propsStart, (size_t)(propsEnd - propsStart));
+			p->styleBytes += (size_t)(propsEnd - propsStart) + 1;
+			styles[i]->propertiesText = p->styleBytes > NSVG_MAX_STYLE_BYTES ? NULL :
+				nsvg__strndup(propsStart, (size_t)(propsEnd - propsStart));
 			if (styles[i]->propertiesText == NULL) {
 				free(styles[i]->className);
 				free(styles[i]);
@@ -3216,7 +3247,7 @@ NSVGimage* nsvgParseFromFile(const char* filename, const char* units, float dpi)
 	if (!fp) goto error;
 	if (fseek(fp, 0, SEEK_END)) goto error;
 	size = ftell(fp);
-	if (size == -1l) goto error;
+	if (size == (size_t)-1l) goto error;
 	if (fseek(fp, 0, SEEK_SET)) goto error;
 	data = (char*)malloc(size+1);
 	if (data == NULL) goto error;

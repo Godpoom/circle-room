@@ -15,7 +15,11 @@
 #include "mcp_json.h"
 #include "platform_win.h"
 
+static std::string g_agentDir;
+void setAgentLogDir(const std::string& dir) { g_agentDir = dir; }
+
 std::string agentLogDir() {
+  if (!g_agentDir.empty()) return g_agentDir;
   wchar_t buf[MAX_PATH];
   DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
   std::string base = (n > 0 && n < MAX_PATH) ? wideToUtf8(buf) : exeDir();
@@ -284,6 +288,7 @@ bool AgentWatch::poll(double now, std::vector<AgentEvent>& finished) {
           break;
         }
       }
+      if (s.partial.size() > (1u << 20)) s.partial.clear();  // no real event line is this long
       if (s.events.size() > 40) s.events.erase(s.events.begin(), s.events.end() - 40);
     } while (FindNextFileW(f, &fd));
     FindClose(f);

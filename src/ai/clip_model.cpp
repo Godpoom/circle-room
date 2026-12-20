@@ -55,7 +55,7 @@ bool Clip::embed(const float* tensors, int n, float* outEmb, std::string& err) {
   if (!model_.run(tensors, {n, 3, kClipSize, kClipSize}, outs, err)) return false;
   const Tensor* e = nullptr;
   for (auto& t : outs)
-    if (t.shape.size() == 2 && t.shape[1] == kEmbDim) e = &t;
+    if (t.shape.size() == 2 && t.shape[1] == kEmbDim && t.data.size() >= (size_t)n * kEmbDim) e = &t;
   if (!e) {
     err = "unexpected CLIP output";
     return false;
@@ -64,6 +64,10 @@ bool Clip::embed(const float* tensors, int n, float* outEmb, std::string& err) {
     const float* s = &e->data[(size_t)i * kEmbDim];
     double nn = 0;
     for (int k = 0; k < kEmbDim; k++) nn += (double)s[k] * s[k];
+    if (!std::isfinite(nn)) {
+      err = "CLIP returned invalid numbers";
+      return false;
+    }
     float inv = (float)(1.0 / std::sqrt(std::max(nn, 1e-12)));
     for (int k = 0; k < kEmbDim; k++) outEmb[(size_t)i * kEmbDim + k] = s[k] * inv;
   }
@@ -142,13 +146,14 @@ bool FaceDetector::detect(const SmallImage& img, std::vector<Face>& faces, std::
     snprintf(n3, sizeof(n3), "bbox_%d", s);
     const Tensor *cls = find(n1), *obj = find(n2), *box = find(n3);
     if (!cls || !obj || !box) continue;
-    int cols = S / s, count = (int)cls->data.size();
+    int cols = S / s, count = (int)std::min({cls->data.size(), obj->data.size(), box->data.size() / 4, (size_t)cols * cols});
     for (int i = 0; i < count; i++) {
       float sc = std::sqrt(std::clamp(cls->data[i], 0.f, 1.f) * std::clamp(obj->data[i], 0.f, 1.f));
-      if (sc < 0.6f) continue;
+      if (!(sc >= 0.6f)) continue;  // also skips NaN
       int rr = i / cols, cc = i % cols;
       const float* b = &box->data[(size_t)i * 4];
       float cx = (cc + b[0]) * s, cy = (rr + b[1]) * s, bw = std::exp(b[2]) * s, bh = std::exp(b[3]) * s;
+      if (!std::isfinite(cx + cy) || !(bw <= 4.f * S && bh <= 4.f * S)) continue;
       cand.push_back({(cx - bw / 2) / scale, (cy - bh / 2) / scale, bw / scale, bh / scale, sc});
     }
   }

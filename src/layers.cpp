@@ -92,14 +92,14 @@ static void makeThumb(const std::vector<uint8_t>& rgb, int w, int h, int maxDim,
 
 bool layerPathAllowed(const std::string& path, std::string& why) {
   why = "only local image files can be layers";
-  if (path.size() < 4 || path.size() >= (size_t)kLayerPathMax) return false;
+  if (path.size() < 4 || path.size() >= (size_t)kLayerPathMax || path.find('\0') != std::string::npos) return false;
   char d = path[0];
   bool drive = ((d >= 'A' && d <= 'Z') || (d >= 'a' && d <= 'z')) && path[1] == ':' && (path[2] == '\\' || path[2] == '/');
   if (!drive || path.find(':', 2) != std::string::npos) return false;  // also rules out \\?\, \\.\ and file:stream
   size_t dot = path.find_last_of('.');
   std::string ext = dot == std::string::npos ? "" : path.substr(dot + 1);
   for (char& c : ext) c = (char)((c >= 'A' && c <= 'Z') ? c + 32 : c);
-  static const char* kExt[] = {"jpg", "jpeg", "jpe", "png", "bmp", "tif", "tiff", "gif", "tga", "psd"};
+  static const char* kExt[] = {"jpg", "jpeg", "jpe", "png", "bmp", "tif", "tiff", "tga", "psd"};
   bool known = false;
   for (const char* e : kExt) known |= ext == e;
   known |= isRawFile(path);  // camera RAW photos can be layers too
@@ -108,6 +108,7 @@ bool layerPathAllowed(const std::string& path, std::string& why) {
     why = "not an image file";
     return false;
   }
+  if (reservedFileName(fileName(path)) || networkOrDevicePath(path)) return false;
   unsigned long long size = 0;
   long long mtime = 0;
   if (isDirectory(path) || !fileInfo(path, size, mtime)) {
@@ -162,6 +163,11 @@ void LayerStore::clear(Renderer& R) {
   strokes_.clear();
   gen_.clear();
   R.dropAllLayers();
+}
+
+void LayerStore::shutdown(Renderer& R) {
+  clear(R);
+  retired_.clear();  // joins
 }
 
 int LayerStore::nextId(const EditParams& p) const {
@@ -265,8 +271,9 @@ bool LayerStore::sync(const EditParams& p, Renderer& R, bool wait) {
               }
             } else if (ok && A->kind == LAYER_TEXT) {
               TextSpec t;
-              parseText(data, t);
-              ok = renderText(t, A->rgb, A->genAlpha, A->w, A->h, A->err);
+              ok = parseText(data, t);
+              if (ok) ok = renderText(t, A->rgb, A->genAlpha, A->w, A->h, A->err);
+              else A->err = "not a text layer file";
             } else if (ok) {
               ok = renderSvg(data, std::min(maxDim, 2048), A->rgb, A->genAlpha, A->w, A->h, A->err);
             }

@@ -34,7 +34,7 @@ if mode == "pending":
       <h2><span data-th>เวอร์ชันก่อนหน้า ไม่มีแอนตี้ไวรัสตัวไหนแจ้ง</span><span data-en>The previous version: nothing flagged</span></h2>
       <p><span data-th>ผล 0/71 นี้เป็นของ <b>CircleRoom.exe {prev_ver}</b> (สแกนวันที่ {prev_th}) ส่วนเวอร์ชันล่าสุด {ver} เพิ่งออก กำลังรอผลสแกน ระหว่างนี้แนะนำให้สแกนไฟล์ที่คุณโหลดมาเองตามขั้นตอนด้านขวา</span>
          <span data-en>This 0/71 is for <b>CircleRoom.exe {prev_ver}</b> (scanned {prev_en}). Version {ver} has just shipped and its scan is pending; until then, please scan your download yourself using the steps on the right.</span></p>
-      <a class="vt" href="https://www.virustotal.com/gui/file/{prev_exe}" target="_blank" rel="noopener">
+      <a class="vt" href="https://www.virustotal.com/gui/file/{prev_exe}" target="_blank" rel="noopener noreferrer">
         <span data-th>ดูรายงานของ {prev_ver} บน VirusTotal</span><span data-en>Open the {prev_ver} report on VirusTotal</span>
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9"/></svg>
       </a>'''
@@ -62,7 +62,7 @@ else:
     head = f'''      <h2><span data-th>{"ไม่มีแอนตี้ไวรัสตัวไหนแจ้งว่าอันตราย" if flagged == "0" else f"แอนตี้ไวรัส {flagged} ตัวแจ้งเตือน"}</span><span data-en>{"No antivirus engine flagged it" if flagged == "0" else (f"{flagged} engine flagged it" if flagged == "1" else f"{flagged} engines flagged it")}</span></h2>
       <p><span data-th>เราส่ง <b>CircleRoom.exe</b> เวอร์ชัน {ver} ให้ VirusTotal สแกนด้วยแอนตี้ไวรัส {engines} ตัว ผลคือพบ {flagged} (สแกนวันที่ {date_th})</span>
          <span data-en>We sent <b>CircleRoom.exe</b> {ver} to VirusTotal, which ran it past {engines} antivirus engines: {flagged} flagged it (scanned {date_en}).</span></p>{note}
-      <a class="vt" href="https://www.virustotal.com/gui/file/{exe}" target="_blank" rel="noopener">
+      <a class="vt" href="https://www.virustotal.com/gui/file/{exe}" target="_blank" rel="noopener noreferrer">
         <span data-th>ดูรายงานบน VirusTotal</span><span data-en>Open the VirusTotal report</span>
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9"/></svg>
       </a>'''

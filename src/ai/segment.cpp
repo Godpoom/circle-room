@@ -44,7 +44,9 @@ bool Segmenter::run(const SmallImage& img, SegResult& out, std::string& err) {
   std::vector<Tensor> outs;
   if (!model_.run(in.data(), {1, 3, H, W}, outs, err)) return false;
   const Tensor& t = outs[0];
-  if (t.shape.size() != 4 || t.shape[1] != 150) {
+  auto side = [](int64_t v) { return v > 0 && v <= 4096; };
+  if (t.shape.size() != 4 || t.shape[1] != 150 || !side(t.shape[2]) || !side(t.shape[3]) ||
+      t.data.size() < (size_t)(150 * t.shape[2] * t.shape[3])) {
     err = "unexpected segmentation output";
     return false;
   }
@@ -69,6 +71,7 @@ bool Segmenter::run(const SmallImage& img, SegResult& out, std::string& err) {
     }
     for (int g = 0; g < REG_COUNT; g++) {
       float p = reg[g] / sum;
+      if (!(p >= 0.f)) p = 0.f;  // NaN
       area[g] += p;
       out.prob[g * n + i] = (uint8_t)std::lround(std::clamp(p, 0.f, 1.f) * 255.f);
     }
@@ -87,7 +90,12 @@ void makeGuide(const SmallImage& img, std::vector<float>& gray) {
 
 // Mean over a (2r+1)^2 window, clamped at the borders; separable running sums, O(N).
 void boxMean(const std::vector<float>& in, int w, int h, int r, std::vector<float>& out) {
-  r = std::max(0, r);  // a negative radius would index before the row
+  if (w <= 0 || h <= 0 || in.size() < (size_t)w * h) {
+    out = in;
+    return;
+  }
+  // A negative radius would index before the row; a huge one overflows x + r.
+  r = std::clamp(r, 0, std::max(w, h));
   std::vector<float> tmp(in.size());
   out.resize(in.size());
   for (int y = 0; y < h; y++) {
@@ -205,7 +213,8 @@ static void guidedRefine(std::vector<float>& p, const std::vector<float>& I, int
 }
 
 static void featherMask(std::vector<float>& p, int W, int H, float feather, float maxDiv) {
-  if (feather <= 0.5f) return;
+  if (!(feather > 0.5f)) return;  // also NaN
+  feather = std::min(feather, 100.f);
   int fr = std::max(1, (int)(feather / 100.f * std::max(W, H) / maxDiv));
   std::vector<float> q;
   boxMean(p, W, H, fr, q);

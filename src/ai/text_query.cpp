@@ -42,6 +42,10 @@ std::string TextQuery::translate(const std::string& thai, std::string& err) {
     return std::string();
   const std::vector<float>& h = eo[0].data;
   int64_t hd = eo[0].shape.size() == 3 ? eo[0].shape[2] : 512;
+  if (hd <= 0 || h.size() < (size_t)(n * hd)) {
+    err = "unexpected translation model output";
+    return std::string();
+  }
   // Greedy decoding; the decoder recomputes the (short) prefix each step.
   std::vector<int64_t> out{mtTok_.pad()};  // decoder_start_token_id
   for (int step = 0; step < 40; step++) {
@@ -52,7 +56,11 @@ std::string TextQuery::translate(const std::string& thai, std::string& err) {
                      {"encoder_hidden_states", DType::F32, h.data(), {1, n, hd}}},
                     {"logits"}, dout, err))
       return std::string();
-    int64_t V = dout[0].shape.back();
+    int64_t V = dout[0].shape.empty() ? 0 : dout[0].shape.back();
+    if (V <= 0 || dout[0].data.size() < (size_t)(t * V)) {
+      err = "unexpected translation model output";
+      return std::string();
+    }
     const float* last = &dout[0].data[(size_t)(t - 1) * V];
     int64_t best = -1;
     float bv = -1e30f;

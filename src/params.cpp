@@ -164,6 +164,7 @@ static void parseCurve(const std::string& v, Curve& c) {
     size_t comma = pt.find(',');
     if (comma == std::string::npos) continue;
     float x = strtof(pt.c_str(), nullptr), y = strtof(pt.c_str() + comma + 1, nullptr);
+    if (!std::isfinite(x) || !std::isfinite(y)) continue;
     if (nc.n > 0 && x <= nc.p[nc.n - 1].x) continue;  // keep points sorted
     nc.p[nc.n++] = {x < 0 ? 0 : (x > 1 ? 1 : x), y < 0 ? 0 : (y > 1 ? 1 : y)};
   }
@@ -368,12 +369,17 @@ bool readSidecar(const std::string& photo, std::string& text) {
   return readSmallText(photo + kSidecarExt, text) || readSmallText(photo + kLegacySidecarExt, text);
 }
 
-void writeSidecar(const std::string& photo, const std::string& text) {
+bool writeSidecar(const std::string& photo, const std::string& text) {
   std::string sc = photo + kSidecarExt, old = photo + kLegacySidecarExt;
-  if (text.empty()) {
-    if (fileExists(sc)) deleteFileU(sc);
-  } else {
-    writeTextFile(sc, text);
-  }
-  if (fileExists(old)) deleteFileU(old);
+  bool ok = text.empty() ? !fileExists(sc) || deleteFileU(sc) : writeTextFile(sc, text);
+  if (ok && fileExists(old)) deleteFileU(old);  // only once the new one is safely there
+  return ok;
+}
+
+std::string sidecarStrokeLines(const std::string& sc) {
+  std::stringstream ss(sc);
+  std::string line, out;
+  while (std::getline(ss, line))
+    if (line.compare(0, 6, "stroke") == 0 || line.compare(0, 5, "heal=") == 0) out += line + "\n";
+  return out;
 }

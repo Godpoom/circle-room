@@ -103,6 +103,11 @@ static bool plausible(const PhotoInfo& p) {
          finite(p.prompts, P_COUNT) && finite(p.emb, kEmbDim) && finite(p.tone.v, kToneDim) && p.thumbLen <= kMaxThumbBytes;
 }
 
+// A bare file name: a crafted cache must not point outside its folder.
+static bool plainName(const std::string& n) {
+  return !n.empty() && n != "." && n != ".." && n.find_first_of(std::string("\\/:\0", 4)) == std::string::npos;
+}
+
 bool loadCache(const std::string& folder, std::vector<PhotoInfo>& out) {
   out.clear();
   unsigned long long fsize = 0;
@@ -137,7 +142,7 @@ bool loadCache(const std::string& folder, std::vector<PhotoInfo>& out) {
     r.raw(p.emb, sizeof(p.emb));
     r.raw(&p.tone, sizeof(p.tone));
     r.pod(p.thumbOff); r.pod(p.thumbLen);
-    if (r.ok && plausible(p)) out.push_back(std::move(p));  // a bad entry is just analysed again
+    if (r.ok && plainName(name) && plausible(p)) out.push_back(std::move(p));  // a bad entry is just analysed again
   }
   if (!r.ok) out.clear();
   return r.ok;

@@ -60,6 +60,8 @@ bool UnigramTokenizer::load(const std::string& file) {
   unk_ = (int)r.u32();
   eos_ = (int)r.u32();
   pad_ = (int)r.u32();
+  // Every piece takes at least 6 bytes, so a count that cannot fit means a damaged file.
+  if (n == 0 || n > (b.size() - r.o) / 6 || (uint32_t)unk_ >= n || (uint32_t)eos_ >= n || (uint32_t)pad_ >= n) return false;
   pieces_.resize(n);
   scores_.resize(n);
   minScore_ = 0;
@@ -107,8 +109,14 @@ static std::string nfkc(const std::string& s) {
   return o;
 }
 
+// Both tokenizers are slower than linear in the length of one word, and the models read only the
+// first ~100 tokens anyway.
+static const size_t kMaxQueryBytes = 1024;
+
 std::vector<int64_t> UnigramTokenizer::encode(const std::string& textIn) const {
-  std::string text = nfkc(textIn);
+  std::string cut = textIn;
+  utf8Cut(cut, kMaxQueryBytes);
+  std::string text = nfkc(cut);
   std::vector<int64_t> ids;
   size_t i = 0;
   while (i < text.size()) {
@@ -236,14 +244,16 @@ std::vector<std::string> ClipBpe::bpe(const std::string& token) const {
 }
 
 std::vector<int64_t> ClipBpe::encode(const std::string& textIn, int ctx) const {
-  std::string text;
-  for (char c : textIn) text += (char)((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
+  std::string text, cut = textIn;
+  utf8Cut(cut, kMaxQueryBytes);
+  ctx = std::max(2, ctx);
+  for (char c : cut) text += (char)((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
   auto isSpace = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
   auto isLetter = [](unsigned char c) { return (c >= 'a' && c <= 'z') || c >= 0x80; };
   auto isDigit = [](unsigned char c) { return c >= '0' && c <= '9'; };
   std::vector<int64_t> ids{49406};
   size_t i = 0;
-  while (i < text.size()) {
+  while (i < text.size() && (int)ids.size() < ctx) {
     unsigned char c = (unsigned char)text[i];
     if (isSpace(c)) { i++; continue; }
     size_t j = i + 1;

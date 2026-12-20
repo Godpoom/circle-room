@@ -131,7 +131,8 @@ def main():
         f"PackageIdentifier: {pid}\nPackageVersion: {version}\nPackageLocale: en-US\nPublisher: IAMPOOM\n"
         f"PublisherUrl: https://github.com/Godpoom\nPublisherSupportUrl: {REPO}/issues\nPackageName: Circle Room\n"
         f"PackageUrl: {SITE}\nLicense: MIT\nLicenseUrl: {REPO}/blob/main/LICENSE\nCopyright: (c) 2026 IAMPOOM\nShortDescription: {json.dumps(SHORT)}\n"
-        f"Description: {json.dumps(LONG)}\nMoniker: circleroom\nTags:\n"  # quoted: the text contains ": " + "".join(f"- {t}\n" for t in TAGS) +
+        f"Description: {json.dumps(LONG)}\nMoniker: circleroom\nTags:\n"  # LONG is quoted: it contains ": "
+        + "".join(f"- {t}\n" for t in TAGS) +
         f"ReleaseNotesUrl: {REPO}/releases/tag/{tag}\nManifestType: defaultLocale\nManifestVersion: 1.28.0\n",
     }
     for name, text in files.items():

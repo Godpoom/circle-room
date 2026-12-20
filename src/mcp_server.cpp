@@ -75,6 +75,17 @@ Result fail(const std::string& why) {
   return r;
 }
 
+// Numbers from the client, forced into a range before they become int or float (a huge double does
+// not fit either). Missing or non-numeric: def, unchanged.
+int inum(const Json& a, const char* k, int def, int lo = -1000000, int hi = 1000000) {
+  const Json* v = a.get(k);
+  return v && v->isNum() && std::isfinite(v->n) ? (int)std::clamp(v->n, (double)lo, (double)hi) : def;
+}
+float fnum(const Json& a, const char* k, float def, float lo = -1e6f, float hi = 1e6f) {
+  const Json* v = a.get(k);
+  return v && v->isNum() && std::isfinite(v->n) ? (float)std::clamp(v->n, (double)lo, (double)hi) : def;
+}
+
 struct Adj {
   const char* key;
   float lo, hi;
@@ -111,13 +122,26 @@ const Adj kAdj[] = {
     {"gradeBalance", -100, 100, "colour grading: shadows vs highlights balance"},
 };
 const char* kBands[kHslBands] = {"red", "orange", "yellow", "green", "aqua", "blue", "purple", "magenta"};
-const char* kGrades[GRADE_COUNT] = {"shadows", "midtones", "highlights", "global"};
 const char* kRegions[ai::REG_COUNT] = {"person", "sky",     "road",   "building", "trees", "grass", "water",
                                        "mountain", "ground", "vehicle", "animal", "walls", "food", "face"};
 const char* kReasons[ai::R_COUNT_BITS] = {"blurry",    "face blurred",     "eyes closed", "overexposed", "underexposed",
                                           "noisy",     "tilted",           "subject cut by the edge", "off balance",
                                           "good composition", "sharp", "good light", "duplicate", "like references"};
 const char* kBlends[BLEND_COUNT] = {"normal", "multiply", "screen", "overlay", "soft-light", "darken", "lighten"};
+
+// Exactly the names list_adjustments gives. Anything else is refused: the names become lines of
+// the settings text, and one with a line break in it could set anything (a layer's file path, say).
+bool knownAdjustment(const std::string& k) {
+  for (const Adj& d : kAdj)
+    if (k == d.key) return true;
+  for (int i = 0; i < kHslBands; i++)
+    for (const char* p : {"hslHue", "hslSat", "hslLum"})
+      if (k == p + std::to_string(i)) return true;
+  for (int i = 0; i < GRADE_COUNT; i++)
+    for (const char* p : {"Hue", "Sat", "Lum"})
+      if (k == "grade" + std::to_string(i) + p) return true;
+  return false;
+}
 
 int regionIndex(const std::string& n) {
   for (int i = 0; i < ai::REG_COUNT; i++)
@@ -311,8 +335,9 @@ std::vector<AgentChange> editChanges(const EditParams& a, const EditParams& b) {
 // Cuts at a character boundary so Thai and other UTF-8 text never ends mid-letter.
 std::string clip(const std::string& s, size_t n) {
   if (s.size() <= n) return s;
-  while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80) n--;
-  return s.substr(0, n) + "...";
+  std::string c = s;
+  utf8Cut(c, n);
+  return c + "...";
 }
 
 // The arguments in one short line ("exposure=0.3, contrast=12"), for the app's activity list.
@@ -449,10 +474,11 @@ std::vector<Tool> tools() {
                  std::string cs = a.str("crop");
                  if (!cs.empty()) {
                    float c[4] = {0, 0, 1, 1};
-                   if (sscanf(cs.c_str(), "%f,%f,%f,%f", &c[0], &c[1], &c[2], &c[3]) != 4 || c[2] <= 0.01f || c[3] <= 0.01f)
+                   if (sscanf(cs.c_str(), "%f,%f,%f,%f", &c[0], &c[1], &c[2], &c[3]) != 4 || !std::isfinite(c[0]) || !std::isfinite(c[1]) ||
+                       !(c[2] > 0.01f) || !(c[3] > 0.01f))
                      return fail("crop must be \"x,y,w,h\" with w and h above 0.01");
-                   c[0] = std::clamp(c[0], 0.f, 1.f);
-                   c[1] = std::clamp(c[1], 0.f, 1.f);
+                   c[0] = std::clamp(c[0], 0.f, 0.99f);
+                   c[1] = std::clamp(c[1], 0.f, 0.99f);
                    c[2] = std::min(c[2], 1.f - c[0]);
                    c[3] = std::min(c[3], 1.f - c[1]);
                    S.prepare();
@@ -460,7 +486,7 @@ std::vector<Tool> tools() {
                    std::vector<uint8_t> rgb;
                    int w, h;
                    S.render(S.p, full, rgb, w, h);
-                   int x0 = (int)(c[0] * w), y0 = (int)(c[1] * h), cw = std::max(1, (int)(c[2] * w)), ch = std::max(1, (int)(c[3] * h));
+                   int x0 = std::clamp((int)(c[0] * w), 0, w - 1), y0 = std::clamp((int)(c[1] * h), 0, h - 1), cw = std::max(1, (int)(c[2] * w)), ch = std::max(1, (int)(c[3] * h));
                    cw = std::min(cw, w - x0);
                    ch = std::min(ch, h - y0);
                    std::vector<uint8_t> out((size_t)cw * ch * 3);
@@ -508,7 +534,7 @@ std::vector<Tool> tools() {
                      std::string data, e2;
                      TextSpec ts;
                      if (readLayerContent(l.path, data, e2)) parseText(data, ts);
-                     std::string ex = ts.text.substr(0, 60);
+                     std::string ex = clip(ts.text, 60);
                      for (char& c : ex) if (c == '\n') c = ' ';
                      what = "text \"" + ex + "\" font " + ts.font + " colour " + colorHex(ts.color);
                    } else if (l.kind == LAYER_VECTOR) {
@@ -571,11 +597,7 @@ std::vector<Tool> tools() {
                  if (const Json* v = a.get("values")) {
                    for (const auto& kv : v->o) {
                      if (!kv.second.isNum()) continue;
-                     bool known = false;
-                     for (const Adj& d : kAdj) known |= kv.first == d.key;
-                     known |= kv.first.compare(0, 6, "hslHue") == 0 || kv.first.compare(0, 6, "hslSat") == 0 ||
-                              kv.first.compare(0, 6, "hslLum") == 0 || kv.first.compare(0, 5, "grade") == 0;
-                     if (!known) { unknown += " " + kv.first; continue; }
+                     if (!knownAdjustment(kv.first)) { unknown += " " + clip(kv.first, 40); continue; }
                      text += kv.first + "=" + fmt("%.6g", kv.second.n) + "\n";
                    }
                  }
@@ -589,7 +611,7 @@ std::vector<Tool> tools() {
                          pts += (pts.empty() ? "" : ";") + fmt("%.5g", pt.a[0].n) + "," + fmt("%.5g", pt.a[1].n);
                    if (!pts.empty()) text += "curve" + std::to_string(idx) + "=" + pts + "\n";
                  }
-                 deserializeParams(text, S.p, true);
+                 deserializeParams(text, S.p, false);  // tone and colour only
                  S.save();
                  return preview(S, unknown.empty() ? "Applied." : "Applied. Unknown names ignored:" + unknown);
                }});
@@ -697,7 +719,7 @@ std::vector<Tool> tools() {
                  S.checkpoint();
                  EditParams& p = S.p;
                  if (a.flag("reset", false)) resetGeometry(p);
-                 if (a.has("rotate90")) p.rotate90 = (p.rotate90 + (int)a.num("rotate90", 0)) & 3;
+                 if (a.has("rotate90")) p.rotate90 = (p.rotate90 + inum(a, "rotate90", 0)) & 3;
                  if (a.has("flip_h")) p.flipH = a.flag("flip_h", false) ? !p.flipH : p.flipH;
                  if (a.has("flip_v")) p.flipV = a.flag("flip_v", false) ? !p.flipV : p.flipV;
                  if (a.has("straighten")) p.straighten = (float)std::clamp(a.num("straighten", 0), -45.0, 45.0);
@@ -706,8 +728,8 @@ std::vector<Tool> tools() {
                  std::string asp = a.str("aspect");
                  if (!asp.empty()) {
                    float n = 0, d = 0;
-                   if (sscanf(asp.c_str(), "%f:%f", &n, &d) == 2 && n > 0 && d > 0) {
-                     float want = n / d, have = (float)fw / fh;
+                   if (sscanf(asp.c_str(), "%f:%f", &n, &d) == 2 && n > 0 && d > 0 && std::isfinite(n / d)) {
+                     float want = std::clamp(n / d, 0.01f, 100.f), have = (float)fw / std::max(1, fh);
                      p.cropW = want < have ? want / have : 1.f;
                      p.cropH = want < have ? 1.f : have / want;
                      p.cropX = (1 - p.cropW) / 2;
@@ -715,10 +737,10 @@ std::vector<Tool> tools() {
                    }
                  }
                  if (a.has("w") || a.has("h") || a.has("x") || a.has("y")) {
-                   p.cropX = (float)a.num("x", p.cropX);
-                   p.cropY = (float)a.num("y", p.cropY);
-                   p.cropW = (float)a.num("w", p.cropW);
-                   p.cropH = (float)a.num("h", p.cropH);
+                   p.cropX = fnum(a, "x", p.cropX, -1.f, 2.f);
+                   p.cropY = fnum(a, "y", p.cropY, -1.f, 2.f);
+                   p.cropW = fnum(a, "w", p.cropW, -1.f, 2.f);
+                   p.cropH = fnum(a, "h", p.cropH, -1.f, 2.f);
                  }
                  constrainCrop(p, fw, fh);
                  sanitizeParams(p);
@@ -798,15 +820,15 @@ std::vector<Tool> tools() {
                      S.p.layers[slot].feather = 10;
                    }
                    LocalLayer& l = S.p.layers[slot];
-                   l.exposure = (float)a.num("exposure", l.exposure);
-                   l.contrast = (float)a.num("contrast", l.contrast);
-                   l.highlights = (float)a.num("highlights", l.highlights);
-                   l.shadows = (float)a.num("shadows", l.shadows);
-                   l.temp = (float)a.num("temp", l.temp);
-                   l.tint = (float)a.num("tint", l.tint);
-                   l.saturation = (float)a.num("saturation", l.saturation);
-                   l.clarity = (float)a.num("clarity", l.clarity);
-                   l.feather = (float)a.num("feather", l.feather);
+                   l.exposure = fnum(a, "exposure", l.exposure);
+                   l.contrast = fnum(a, "contrast", l.contrast);
+                   l.highlights = fnum(a, "highlights", l.highlights);
+                   l.shadows = fnum(a, "shadows", l.shadows);
+                   l.temp = fnum(a, "temp", l.temp);
+                   l.tint = fnum(a, "tint", l.tint);
+                   l.saturation = fnum(a, "saturation", l.saturation);
+                   l.clarity = fnum(a, "clarity", l.clarity);
+                   l.feather = fnum(a, "feather", l.feather);
                  }
                  sanitizeParams(S.p);
                  S.masksDirty = true;
@@ -857,12 +879,12 @@ std::vector<Tool> tools() {
                  int added = 0;
                  for (const Json& s : st->a) {
                    HealStroke h;
-                   h.radius = (float)s.num("radius", 0.03) * scale;
+                   h.radius = fnum(s, "radius", 0.03f, 0.f, 1.f) * scale;
                    if (const Json* ps = s.get("points"))
                      for (const Json& pt : ps->a)
                        if (pt.isArr() && pt.a.size() == 2 && pt.a[0].isNum() && pt.a[1].isNum()) {
                          float ox, oy;
-                         viewToOriented(g, (float)pt.a[0].n, (float)pt.a[1].n, ox, oy);
+                         viewToOriented(g, (float)std::clamp(pt.a[0].n, -1.0, 2.0), (float)std::clamp(pt.a[1].n, -1.0, 2.0), ox, oy);
                          h.pts.push_back(ox);
                          h.pts.push_back(oy);
                        }
@@ -899,17 +921,17 @@ std::vector<Tool> tools() {
   };
   auto applyLayer = [](Session& S, ImageLayer& l, const Json& a, std::string& note) {
     Geometry g = S.geom();
-    float vx = (float)a.num("x", -1), vy = (float)a.num("y", -1);
+    float vx = fnum(a, "x", -1), vy = fnum(a, "y", -1);
     if (vx >= 0 && vy >= 0) {
       float ox, oy;
       viewToOriented(g, vx, vy, ox, oy);
       l.cx = ox;
       l.cy = oy;
     }
-    if (a.has("width")) l.scale = (float)a.num("width", .5) * g.outW / std::max(1, S.R.orientedW());
-    l.rotate = (float)a.num("rotate", l.rotate);
-    l.opacity = (float)a.num("opacity", l.opacity);
-    l.feather = (float)a.num("feather", l.feather);
+    if (a.has("width")) l.scale = fnum(a, "width", .5f) * g.outW / std::max(1, S.R.orientedW());
+    l.rotate = fnum(a, "rotate", l.rotate);
+    l.opacity = fnum(a, "opacity", l.opacity);
+    l.feather = fnum(a, "feather", l.feather);
     if (a.has("flip")) l.flipH = a.flag("flip", false);
     if (a.has("hidden")) l.hidden = a.flag("hidden", false);
     std::string bl = a.str("blend");
@@ -1005,7 +1027,7 @@ std::vector<Tool> tools() {
   // Shared placement: centre (x, y) in view coordinates, the layer's width from a view width share.
   auto place = [](Session& S, ImageLayer& l, const Json& a, float defaultWidthShare) {
     Geometry g = S.geom();
-    float vx = (float)a.num("x", 0.5), vy = (float)a.num("y", 0.5);
+    float vx = fnum(a, "x", 0.5f), vy = fnum(a, "y", 0.5f);
     if (a.has("x") || a.has("y") || !l.scale) {
       float ox, oy;
       viewToOriented(g, vx, vy, ox, oy);
@@ -1013,8 +1035,8 @@ std::vector<Tool> tools() {
       l.cy = oy;
     }
     if (defaultWidthShare > 0) l.scale = defaultWidthShare * g.outW / std::max(1, S.R.orientedW());
-    if (a.has("rotate")) l.rotate = (float)a.num("rotate", 0);
-    if (a.has("opacity")) l.opacity = (float)a.num("opacity", 100);
+    if (a.has("rotate")) l.rotate = fnum(a, "rotate", 0);
+    if (a.has("opacity")) l.opacity = fnum(a, "opacity", 100);
     std::string bl = a.str("blend");
     for (int i = 0; i < BLEND_COUNT; i++)
       if (bl == kBlends[i]) l.blend = i;
@@ -1047,6 +1069,7 @@ std::vector<Tool> tools() {
                },
                [drawResult](Session& S, const Json& a) {
                  std::string path = a.str("path");
+                 if (reservedFileName(fileName(path))) return fail("That name belongs to Windows; pick another.");
                  if (path.size() < 5 || (path.substr(path.size() - 4) != ".png" && path.substr(path.size() - 4) != ".PNG"))
                    return fail("path must end in .png");
                  if (fileExists(path)) return fail("That file already exists; pick a new name (canvases never overwrite).");
@@ -1095,7 +1118,7 @@ std::vector<Tool> tools() {
                [drawResult, freeSlot, place, newLayer](Session& S, const Json& a) {
                  std::string err;
                  if (!ensurePhoto(S, a, err)) return fail(err);
-                 int idx = a.has("layer") ? (int)a.num("layer", -1) : -1;
+                 int idx = a.has("layer") ? inum(a, "layer", -1) : -1;
                  TextSpec t;
                  if (idx >= 0) {
                    if (idx >= kMaxImgLayers || !S.p.img[idx].enabled || S.p.img[idx].kind != LAYER_TEXT)
@@ -1114,19 +1137,19 @@ std::vector<Tool> tools() {
                  if (al == "left") t.align = 0;
                  else if (al == "center" || al == "centre") t.align = 1;
                  else if (al == "right") t.align = 2;
-                 if (a.has("spacing")) t.spacing = std::clamp((float)a.num("spacing", 100), 50.f, 300.f);
-                 if (a.has("outline")) t.outline = std::clamp((float)a.num("outline", 0), 0.f, 30.f);
+                 if (a.has("spacing")) t.spacing = fnum(a, "spacing", 100, 50.f, 300.f);
+                 if (a.has("outline")) t.outline = fnum(a, "outline", 0, 0.f, 30.f);
                  std::vector<uint8_t> rgb, al8;
                  int rw = 0, rh = 0;
                  if (!renderText(t, rgb, al8, rw, rh, err)) return fail("Cannot render the text: " + err);
                  std::string file;
                  if (!writeLayerContent(S.path, serializeText(t), "crtext", file, err)) return fail(err);
-                 S.checkpoint();
                  int slot = idx >= 0 ? idx : freeSlot(S);
                  if (slot < 0) return fail("All " + std::to_string(kMaxImgLayers) + " layers are used; remove one first.");
+                 S.checkpoint();
                  Geometry g = S.geom();
                  float widthShare = -1;
-                 if (idx < 0 || a.has("size")) widthShare = (float)std::clamp(a.num("size", 0.1), 0.005, 2.0) * g.outH * rw / rh / std::max(1, g.outW);
+                 if (idx < 0 || a.has("size")) widthShare = (float)std::clamp(a.num("size", 0.1), 0.005, 2.0) * g.outH * rw / std::max(1, rh) / std::max(1, g.outW);
                  ImageLayer* l;
                  if (idx >= 0) {
                    l = &S.p.img[slot];
@@ -1177,19 +1200,19 @@ std::vector<Tool> tools() {
                  std::vector<uint8_t> rgb, al8;
                  int rw = 0, rh = 0;
                  if (!renderSvg(svg, 256, rgb, al8, rw, rh, err)) return fail(err);
-                 int idx = a.has("layer") ? (int)a.num("layer", -1) : -1;
+                 int idx = a.has("layer") ? inum(a, "layer", -1) : -1;
                  if (idx >= 0 && (idx >= kMaxImgLayers || !S.p.img[idx].enabled || S.p.img[idx].kind != LAYER_VECTOR))
                    return fail("Layer " + std::to_string(idx) + " is not a drawing layer (see get_info).");
                  std::string file;
                  if (!writeLayerContent(S.path, svg, "svg", file, err)) return fail(err);
-                 S.checkpoint();
                  int slot = idx >= 0 ? idx : freeSlot(S);
                  if (slot < 0) return fail("All " + std::to_string(kMaxImgLayers) + " layers are used; remove one first.");
+                 S.checkpoint();
                  Geometry g = S.geom();
                  float widthShare = -1;
                  if (a.has("width")) widthShare = (float)std::clamp(a.num("width", 1), 0.005, 4.0);
                  else if (idx < 0) {
-                   float va = (float)g.outW / std::max(1, g.outH), sa = (float)rw / rh;
+                   float va = (float)g.outW / std::max(1, g.outH), sa = (float)rw / std::max(1, rh);
                    widthShare = sa >= va ? 1.f : sa / va;
                  }
                  ImageLayer* l;
@@ -1240,7 +1263,7 @@ std::vector<Tool> tools() {
                [applyLayer](Session& S, const Json& a) {
                  std::string err;
                  if (!ensurePhoto(S, a, err)) return fail(err);
-                 int i = (int)a.num("index", -1);
+                 int i = inum(a, "index", -1);
                  if (i < 0 || i >= kMaxImgLayers || !S.p.img[i].enabled) return fail("No layer with that index (see get_info).");
                  S.checkpoint();
                  std::string note;
@@ -1263,7 +1286,7 @@ std::vector<Tool> tools() {
                [](Session& S, const Json& a) {
                  std::string err;
                  if (!ensurePhoto(S, a, err)) return fail(err);
-                 int i = (int)a.num("index", -1);
+                 int i = inum(a, "index", -1);
                  if (i < 0 || i >= kMaxImgLayers || !S.p.img[i].enabled) return fail("No layer with that index.");
                  S.checkpoint();
                  for (int j = i; j + 1 < kMaxImgLayers; j++) S.p.img[j] = S.p.img[j + 1];
@@ -1317,7 +1340,7 @@ std::vector<Tool> tools() {
                  if (!ensurePhoto(S, a, err)) return fail(err);
                  S.prepare();
                  Geometry g = S.geom();
-                 int w = g.outW, h = g.outH, L = (int)a.num("long_edge", 0);
+                 int w = g.outW, h = g.outH, L = inum(a, "long_edge", 0);
                  if (L > 0 && L < std::max(w, h)) {
                    double k = (double)L / std::max(w, h);
                    w = std::max(1, (int)std::lround(w * k));
@@ -1402,7 +1425,7 @@ std::vector<Tool> tools() {
                    const ai::PhotoInfo& p = photos[e.idx];
                    list.push_back(&p);
                    std::string why;
-                   for (int k = 0; k < ai::R_COUNT_BITS; k++)
+                   for (int k = 0; k < (int)ai::R_COUNT_BITS; k++)
                      if (e.reasons & (1u << k)) why += std::string(why.empty() ? "" : ", ") + kReasons[k];
                    r.text += std::to_string(i + 1) + ". " + p.path + "  score " + fmt("%.0f", e.score) +
                              (e.groupSize > 1 ? "  (best of " + std::to_string(e.groupSize) + ")" : "") +
@@ -1430,7 +1453,7 @@ std::vector<Tool> tools() {
                  ai::TextQuery q;
                  float emb[ai::kEmbDim];
                  std::string english;
-                 if (!q.load(err) || !q.embed(a.str("query"), emb, &english, err)) return fail("Search AI unavailable: " + err);
+                 if (!q.load(err) || !q.embed(clip(a.str("query"), 400), emb, &english, err)) return fail("Search AI unavailable: " + err);
                  q.release();
                  ai::ortUnload();
                  std::vector<std::pair<float, int>> s;
@@ -1505,13 +1528,11 @@ std::vector<Tool> tools() {
                      copyLayers(out, res.params);
                      std::memcpy(out.img, base.img, sizeof(out.img));
                      out.heals = base.heals;
-                     std::string keep;
-                     std::stringstream ss(sc);
-                     std::string line;
-                     while (std::getline(ss, line))
-                       if (line.compare(0, 6, "stroke") == 0 || line.compare(0, 5, "heal=") == 0) keep += line + "\n";
-                     sc = serializeParams(out, true) + keep;
-                     writeSidecar(path, sc);
+                     sc = serializeParams(out, true) + sidecarStrokeLines(sc);
+                     if (!writeSidecar(path, sc)) {
+                       failed++;
+                       continue;
+                     }
                      done++;
                    }
                    if (!outDir.empty()) {
@@ -1554,8 +1575,10 @@ void send(const Json& msg) {
 }
 
 bool readLine(std::string& buf, std::string& line) {
+  size_t seen = 0;  // already searched
   for (;;) {
-    size_t nl = buf.find('\n');
+    size_t nl = buf.find('\n', seen);
+    seen = buf.size();
     if (nl != std::string::npos) {
       line = buf.substr(0, nl);
       buf.erase(0, nl + 1);
@@ -1599,9 +1622,78 @@ const char* kInstructions =
     "preview=none between steps and view with crop to check details. Coordinates are 0..1 of the current view image (after crop), x to the "
     "right, y down. undo steps back. The user can open the same photos in the Circle Room app to see your edits.";
 
+// Full path with links resolved as far as the path exists.
+std::wstring realPath(const std::string& path) {
+  std::wstring w = utf8ToWide(path);
+  DWORD n = GetFullPathNameW(w.c_str(), 0, nullptr, nullptr);
+  if (!n) return std::wstring();
+  std::wstring full(n, L'\0');
+  full.resize(GetFullPathNameW(w.c_str(), n, &full[0], nullptr));
+  std::wstring head = full, tail;
+  for (;;) {
+    HANDLE h = CreateFileW(head.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+      std::wstring fin(32768, L'\0');
+      DWORD m = GetFinalPathNameByHandleW(h, &fin[0], (DWORD)fin.size(), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+      CloseHandle(h);
+      if (m == 0 || m >= fin.size()) return full;
+      fin.resize(m);
+      if (fin.compare(0, 8, L"\\\\?\\UNC\\") == 0) fin = L"\\\\" + fin.substr(8);
+      else if (fin.compare(0, 4, L"\\\\?\\") == 0) fin.erase(0, 4);
+      while (!fin.empty() && fin.back() == L'\\') fin.pop_back();
+      return fin + tail;
+    }
+    size_t cut = head.find_last_of(L'\\');
+    if (cut == std::wstring::npos || cut < 3) return full;
+    tail = head.substr(cut) + tail;
+    head.resize(cut);
+  }
+}
+
+bool inside(std::wstring root, const std::wstring& p) {
+  while (!root.empty() && (root.back() == L'\\' || root.back() == L'/')) root.pop_back();
+  return !root.empty() && p.size() >= root.size() && _wcsnicmp(p.c_str(), root.c_str(), root.size()) == 0 &&
+         (p.size() == root.size() || p[root.size()] == L'\\');
+}
+
 }  // namespace
 
-int mcpServe(std::string& err) {
+bool mcpPathAllowed(const std::string& path, const std::vector<std::string>& roots, std::string& why) {
+  why = "not a usable file path";
+  if (path.empty() || path.size() > 4000 || path.find('\0') != std::string::npos) return false;
+  std::wstring w = utf8ToWide(path);
+  DWORD n = GetFullPathNameW(w.c_str(), 0, nullptr, nullptr);
+  if (!n) return false;
+  std::wstring full(n, L'\0');
+  full.resize(GetFullPathNameW(w.c_str(), n, &full[0], nullptr));
+  if (full.compare(0, 4, L"\\\\?\\") == 0 || full.compare(0, 4, L"\\\\.\\") == 0) return false;  // devices
+  bool unc = full.compare(0, 2, L"\\\\") == 0;
+  if (full.find(L':', unc ? 0 : 2) != std::wstring::npos) return false;  // file:stream
+  if (unc) {  // compared as text first: a server we were not given must not even be contacted
+    for (const std::string& r : roots)
+      if (inside(utf8ToWide(r), full)) return inside(realPath(r), realPath(path));
+    why = "network paths are off; start the server with --root <that folder> to allow one";
+    return false;
+  }
+  if (roots.empty()) {
+    if (!networkOrDevicePath(path)) return true;
+    why = "this path leads to a network server; start the server with --root <that folder> to allow it";
+    return false;
+  }
+  why = "outside the folders this server may use (--root)";
+  if (networkOrDevicePath(path)) return false;
+  for (const std::string& r : roots)
+    if (inside(realPath(r), realPath(path))) return true;
+  return false;
+}
+
+int mcpServe(std::string& err, const std::vector<std::string>& roots) {
+  for (const std::string& r : roots)
+    if (!isDirectory(r)) {
+      err = "--root: not a folder: " + r;
+      return 2;
+    }
   // Our protocol channel is the original stdout; anything else that prints goes to stderr.
   g_in = GetStdHandle(STD_INPUT_HANDLE);
   g_out = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -1688,7 +1780,16 @@ int mcpServe(std::string& err) {
       activity.call(callId, name, target, argSummary(*args));
       Result res;
       try {
-        res = tool->run(S, *args);
+        std::string why;
+        auto check = [&](const std::string& p) {
+          if (res.error || p.empty() || mcpPathAllowed(p, roots, why)) return;
+          res = fail("Cannot use " + clip(p, 200) + ": " + why);
+        };
+        for (const char* k : {"path", "image", "output", "folder", "export_dir"}) check(args->str(k));
+        if (const Json* ps = args->get("paths"))
+          for (const Json& x : ps->a)
+            if (x.isStr()) check(x.s);
+        if (!res.error) res = tool->run(S, *args);
       } catch (const std::exception& e) {
         res = fail(std::string("internal error: ") + e.what());
       }
@@ -1732,6 +1833,15 @@ std::vector<McpClient> mcpClients() {
   std::string exe = exeDir() + "\\CircleRoom.exe";
   std::string jexe;
   json::detail::esc(jexe, exe);  // JSON-escaped, quotes included
+  // For a terminal: double quotes work in cmd and PowerShell, but PowerShell expands $ and ` inside them.
+  std::string shell = "\"" + exe + "\"";
+  if (exe.find_first_of("$`") != std::string::npos) {
+    shell = "'";
+    for (char ch : exe) shell += ch == '\'' ? std::string("''") : std::string(1, ch);
+    shell += "'";
+  }
+  // TOML: a literal string unless the path has a ' in it (a JSON string is a valid TOML basic string).
+  std::string toml = exe.find('\'') == std::string::npos ? "'" + exe + "'" : jexe;
   // The common "mcpServers" block most agents read (Claude Desktop, Cursor, Gemini, Qwen, Kimi, DeepSeek TUI, ...).
   std::string common = "{\n  \"mcpServers\": {\n    \"circle-room\": {\n      \"command\": " + jexe +
                        ",\n      \"args\": [\"--mcp\"]\n    }\n  }\n}";
@@ -1744,13 +1854,13 @@ std::vector<McpClient> mcpClients() {
            (nested ? "\"servers\": {\n      " + server + "\n    }" : server) + "\n  }\n}";
   };
   std::vector<McpClient> c;
-  c.push_back({"Claude Code", T_McpClaudeHow, {"claude mcp add --scope user circle-room -- \"" + exe + "\" --mcp"}});
+  c.push_back({"Claude Code", T_McpClaudeHow, {"claude mcp add --scope user circle-room -- " + shell + " --mcp"}});
   c.push_back({"Codex (OpenAI)", T_McpCodexHow,
-               {"[mcp_servers.circle-room]\ncommand = '" + exe + "'\nargs = [\"--mcp\"]\nstartup_timeout_sec = 30\ntool_timeout_sec = 600"}});
+               {"[mcp_servers.circle-room]\ncommand = " + toml + "\nargs = [\"--mcp\"]\nstartup_timeout_sec = 30\ntool_timeout_sec = 600"}});
   c.push_back({"OpenCode", T_McpOpenCodeHow,
                {local("https://opencode.ai/config.json", false), local("https://opencode.ai/config.json", true)}});
   c.push_back({"MiMo Code (Xiaomi)", T_McpMimoHow, {local("https://mimo.xiaomi.com/mimocode/config.json", false)}});
-  c.push_back({"Kimi Code", T_McpKimiHow, {"kimi mcp add --transport stdio circle-room -- \"" + exe + "\" --mcp", common}});
+  c.push_back({"Kimi Code", T_McpKimiHow, {"kimi mcp add --transport stdio circle-room -- " + shell + " --mcp", common}});
   c.push_back({"Qwen Code", T_McpQwenHow, {common}});
   c.push_back({"DeepSeek TUI", T_McpDeepSeekHow, {common}});
   c.push_back({"Z Code (Zhipu)", T_McpZcodeHow, {"Command:   " + exe + "\nArguments: --mcp", common}});

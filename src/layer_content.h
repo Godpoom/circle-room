@@ -12,7 +12,10 @@
 std::string layerContentDir(const std::string& photo);
 // Writes data as "<hash>.<ext>" (once; identical content reuses the file). ext: "crtext" or "svg".
 bool writeLayerContent(const std::string& photo, const std::string& data, const char* ext, std::string& path, std::string& err);
-bool readLayerContent(const std::string& path, std::string& data, std::string& err);  // at most 4 MB
+constexpr size_t kMaxTextChars = 4000;  // per text layer (up to 3 UTF-8 bytes each)
+
+// At most 4 MB. The path comes from a sidecar, so only a local .crtext / .svg file is opened.
+bool readLayerContent(const std::string& path, std::string& data, std::string& err);
 bool isTextContent(const std::string& path);
 bool isVectorContent(const std::string& path);
 
@@ -50,7 +53,7 @@ struct FontEntry {
 };
 void initFonts();                              // once per process; cheap after the first call
 void reloadFonts();                            // after a font was made or installed
-const std::vector<FontEntry>& fontList();      // sorted by family name
+std::vector<FontEntry> fontList();             // sorted by family name (a copy: workers may reload the list)
 bool fontAvailable(const std::string& family);
 std::string userFontDir();
 bool loadPrivateFont(const std::string& file);  // usable in this app from now on

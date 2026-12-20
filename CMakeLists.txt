@@ -7,6 +7,11 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
+# Hardening for everything that parses files: stack canaries, checked string/memory calls.
+if(MINGW)
+  add_compile_options(-fstack-protector-strong "$<$<CONFIG:Release>:-U_FORTIFY_SOURCE;-D_FORTIFY_SOURCE=2>")
+endif()
+
 # --- GLFW (vendored in third_party/glfw) ---
 set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
 set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -45,8 +50,18 @@ if(WIN32)
 endif()
 add_executable(CircleRoom WIN32 ${APP_SOURCES} ${APP_RC})
 target_include_directories(CircleRoom PRIVATE src third_party/stb third_party/onnxruntime/include)
-target_link_libraries(CircleRoom PRIVATE imgui glfw libraw comdlg32 shell32 ole32 oleaut32 uuid windowscodecs psapi winhttp bcrypt advapi32 gdi32 user32 crypt32)
+target_link_libraries(CircleRoom PRIVATE imgui glfw libraw comdlg32 shell32 ole32 oleaut32 uuid windowscodecs psapi advapi32 gdi32 user32)
 if(MINGW)
+  # WINHTTP, bcrypt and CRYPT32 are not "known DLLs": Windows would look for them next to the exe
+  # first, before main() can forbid it. Loaded on first use instead, they come from System32.
+  foreach(lib winhttp bcrypt crypt32)
+    set(def ${CMAKE_SOURCE_DIR}/res/${lib}.def)
+    set(out ${CMAKE_BINARY_DIR}/lib${lib}_delay.a)
+    add_custom_command(OUTPUT ${out} COMMAND ${CMAKE_DLLTOOL} -d ${def} --output-delaylib ${out} DEPENDS ${def})
+    target_sources(CircleRoom PRIVATE ${out})
+    target_link_libraries(CircleRoom PRIVATE ${out})
+  endforeach()
   target_compile_options(CircleRoom PRIVATE -Wall -Wno-unused-function)
-  target_link_options(CircleRoom PRIVATE -static -static-libgcc -static-libstdc++ $<$<CONFIG:Release>:-s>)
+  target_link_options(CircleRoom PRIVATE -static -static-libgcc -static-libstdc++ $<$<CONFIG:Release>:-s>
+    -Wl,--dynamicbase,--high-entropy-va,--nxcompat,--tsaware)
 endif()

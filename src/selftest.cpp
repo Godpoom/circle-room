@@ -6,12 +6,22 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
 #include <process.h>
 #include <thread>
 #include <string>
 #include <vector>
 
 #include "agent_log.h"
+#include "ai/style_match.h"
+#include "ai/tokenizers.h"
+#include "curves.h"
+#include "history.h"
+#include "http_client.h"
+#include "mcp_server.h"
 #include "ai_gen.h"
 #include "mcp_json.h"
 #include "openrouter.h"
@@ -281,8 +291,181 @@ void testWrites(const std::string& dir) {
   check(!readSidecar(photo, t), "oversized sidecar is ignored");
 }
 
+// PNG whose image data unpacks to far more than its header says: a run of stored deflate blocks.
+std::vector<uint8_t> pngWith(uint32_t w, uint32_t h, size_t unpacked) {
+  std::vector<uint8_t> z = {0x78, 0x01};
+  for (size_t left = unpacked; left;) {
+    uint32_t n = (uint32_t)std::min<size_t>(left, 65535);
+    left -= n;
+    for (uint8_t b : {(uint8_t)(left ? 0 : 1), (uint8_t)n, (uint8_t)(n >> 8), (uint8_t)~n, (uint8_t)(~n >> 8)}) z.push_back(b);
+    z.insert(z.end(), n, 0);
+  }
+  putBE32(z, 0);  // Adler-32: the reader does not check it
+  std::vector<uint8_t> b = pngHeader(w, h);
+  putBE32(b, (uint32_t)z.size());
+  for (char c : std::string("IDAT")) b.push_back((uint8_t)c);
+  b.insert(b.end(), z.begin(), z.end());
+  putBE32(b, 0);
+  putBE32(b, 0);
+  for (char c : std::string("IEND")) b.push_back((uint8_t)c);
+  putBE32(b, 0);
+  return b;
+}
+
+void testHostileImages(const std::string& dir) {
+  printf("hostile images\n");
+  std::vector<uint8_t> rgb;
+  int w = 0, h = 0;
+  auto decode = [&](const std::vector<uint8_t>& b) { return decodeRgbMem(b.data(), b.size(), rgb, w, h); };
+  check(decode(pngWith(4, 4, 4 * 13)) && w == 4 && h == 4, "a hand-made 4 x 4 PNG opens");
+  std::vector<uint8_t> bomb = pngWith(1, 1, 40 << 20);
+  size_t before = processPrivateWorkingSet();
+  decode(bomb);
+  size_t after = processPrivateWorkingSet();
+  check(after < before + (16u << 20), "a 1 x 1 PNG that unpacks to 40 MB does not use that memory");
+  // BMP with 256 colours whose pixel data starts inside the header
+  std::vector<uint8_t> bmp = {'B', 'M'};
+  for (uint32_t v : {0u, 0u, 20u, 40u, 16u, 16u, 1u | 8u << 16, 0u, 0u, 0u, 0u, 0u, 0u}) put32(bmp, v);
+  for (int i = 0; i < 256; i++) bmp.push_back((uint8_t)i);
+  check(!decode(bmp), "BMP without a palette is refused");
+  check(!decode({0xFF, 0xD8, 0xFF, 0xC0, 0, 11, 8, 0, 64, 0, 64, 1, 1, 0x11, 0, 0xFF, 0xD9}), "JPEG without image data is refused");
+  std::vector<uint8_t> gif = {'G', 'I', 'F', '8', '9', 'a', 0x50, 0x57, 0x50, 0x57, 0, 0, 0, 0x2C};
+  check(!decode(gif), "GIF is not opened");
+  std::string err, p = dir + "\\x.png";
+  std::vector<uint8_t> px(12, 1);
+  check(!writeImage(p, px.data(), 0, 4, true, 90, err) && !writeImage(p, px.data(), 70000, 1, false, 90, err),
+        "impossible export sizes are refused");
+}
+
+void testHostileSvg(const std::string& dir) {
+  printf("hostile drawings\n");
+  std::vector<uint8_t> rgb, al;
+  int w = 0, h = 0;
+  std::string err;
+  auto draw = [&](const std::string& body) {
+    err.clear();
+    return renderSvg("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\">" + body + "</svg>", 512, rgb, al, w, h, err);
+  };
+  check(draw("<rect width=\"50\" height=\"50\" fill=\"red\"/>") && w > 0 && rgb[0] > 200 && al[0] == 255, "an ordinary drawing renders");
+  draw("<style>.a{class:a}</style><rect class=\"a\" width=\"50\" height=\"50\"/>");
+  draw("<style>.a{style:class:a}</style><rect class=\"a\" style=\"style:style:fill:red\" width=\"50\" height=\"50\"/>");
+  check(true, "a style that names itself does not recurse");
+  auto t0 = std::chrono::steady_clock::now();
+  draw("<path d=\"M0 0 L100 100\" stroke=\"red\" stroke-width=\"2\" stroke-dasharray=\"0.0000001 0.0000001\"/>");
+  draw("<path d=\"M0 0 L1e30 1e30\" stroke=\"red\" stroke-width=\"1e30\" stroke-dasharray=\"1 1\"/>");
+  std::string many;
+  for (int i = 0; i < 20000; i++) many += "<circle cx=\"50\" cy=\"50\" r=\"49\" stroke=\"red\" stroke-dasharray=\"0.3\"/>";
+  draw(many);
+  double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  printf("  (hostile strokes handled in %.2f s)\n", s);
+  check(s < 20.0, "tiny dashes, huge paths and 20,000 strokes end quickly");
+  for (const char* b : {"<path d=\"M0e400 0 L nan inf\" fill=\"red\"/>", "<rect transform=\"matrix(0 0 0 0 0 0)\" width=\"9\" height=\"9\"/>",
+                        "<rect fill=\"url(#g)\" width=\"9\" height=\"9\"/><linearGradient id=\"g\" xlink:href=\"\"/>",
+                        "<rect style=\"fill\" width=\"9\" height=\"9\"/>", "<rect style=\"\" transform=\"rotate(\" width=\"9\" height=\"9\"/>"})
+    draw(b);
+  check(!renderSvg("<svg width=\"1e-30\" height=\"1e30\"><rect width=\"1\" height=\"1\"/></svg>", 512, rgb, al, w, h, err) || (w > 0 && h > 0),
+        "broken numbers, transforms and styles are survived");
+  // Layer files: only our own two kinds, whoever names the path
+  std::string secret = dir + "\\secret.txt", data;
+  writeTextFile(secret, "text=PRIVATE\n");
+  check(!readLayerContent(secret, data, err) && data.empty(), "a layer cannot read a .txt file");
+  check(!readLayerContent("\\\\192.0.2.1\\s\\a.svg", data, err), "a layer does not open a network share");
+}
+
+void testHostileText(const std::string& dir) {
+  printf("hostile text and numbers\n");
+  Json j;
+  check(json::parse("{\"a\":\"x\\u0000y\\ud800z\"}", j) && j.get("a")->s.find('\0') == std::string::npos, "JSON strings never hold a NUL");
+  check(!json::parse("{\"a\":1e999}", j) || (j.get("a") && std::isfinite(j.get("a")->n)), "JSON numbers are finite");
+  check(!json::parse("{\"a\":01x}", j) && !json::parse(std::string(100000, '['), j), "broken and endlessly nested JSON is refused");
+
+  Curve c = {};
+  float lut[256];
+  bool finite = true, flat;
+  c.n = 3;
+  c.p[0] = {0, 0}, c.p[1] = {0.5f, 1e-38f}, c.p[2] = {0.500002f, 1.f};
+  buildCurveLUT(c, lut);
+  for (float v : lut) finite &= std::isfinite(v) && v >= 0 && v <= 1;
+  c.p[1] = c.p[2] = {0.5f, 0.5f};
+  buildCurveLUT(c, lut);
+  for (float v : lut) finite &= std::isfinite(v);
+  c.n = 0;
+  buildCurveLUT(c, lut);
+  flat = lut[0] == 0.f && lut[255] == 1.f && evalCurve(c, 0.25f) == 0.25f;
+  check(finite && flat, "tone curves with touching or missing points stay finite");
+
+  History none;
+  none.undo(), none.redo(), none.jump(3);
+  check(none.index() == -1 && isDefault(none.current()), "undo before any photo is harmless");
+
+  check(sidecarStrokeLines("exposure=1\nstroke1=a\nheal=b\nimg0Id=1\n") == "stroke1=a\nheal=b\n", "batch edits keep brush strokes and erasures");
+
+  std::string th = "\xE0\xB8\x81\xE0\xB8\x82";
+  utf8Cut(th, 4);
+  check(th == "\xE0\xB8\x81", "Thai text is cut between letters");
+  check(reservedFileName("NUL") && reservedFileName("con.txt") && reservedFileName("COM1") && !reservedFileName("console.txt") &&
+            safeFileStem("a/b:c", "x") == "a_b_c" && safeFileStem("..", "x") == "x" && safeFileStem("nul", "x") == "_nul",
+        "names typed by people become safe file names");
+
+  // Style files are shared between people
+  ai::StyleSet st;
+  std::string sf = dir + "\\s.lrs";
+  st.name = "look";
+  st.refs.resize(2);
+  std::memset((void*)&st.refs[0].tone, 0, sizeof(st.refs[0].tone));
+  std::memset((void*)&st.refs[1].tone, 0, sizeof(st.refs[1].tone));
+  std::memset(st.refs[0].emb, 0, sizeof(st.refs[0].emb));
+  std::memset(st.refs[1].emb, 0, sizeof(st.refs[1].emb));
+  ai::StyleSet back;
+  check(st.save(sf) && back.load(sf) && back.refs.size() == 2 && !fileExists(sf + ".tmp"), "a style file round trips");
+  st.refs[1].emb[3] = NAN;
+  check(st.save(sf) && !back.load(sf), "a style file with invalid numbers is refused");
+  std::vector<uint8_t> fake = {'P', 'E', 'U', 'V'};
+  for (uint32_t v : {0xFFFFFFF0u, 1u, 0u, 2u, 0u}) put32(fake, v);
+  ai::UnigramTokenizer ut;
+  std::string vf = dir + "\\vocab.bin";
+  writeBytes(vf, fake);
+  check(!ut.load(vf), "a vocabulary claiming 4 billion words is refused");
+
+  // A cache entry that points outside its folder
+  std::string folder = dir + "\\cache2";
+  ensureDir(folder);
+  std::vector<ai::PhotoInfo> items(2), got;
+  items[0].path = folder + "\\ok.jpg";
+  items[1].path = folder + "\\ab.jpg";
+  items[0].w = items[0].h = items[1].w = items[1].h = 10;
+  ai::saveCache(folder, items);
+  std::vector<unsigned char> raw;
+  readFileBytes(folder + "\\.photoeditor_ai", raw);
+  const std::string from = "ab.jpg", to = "..\\xjp";
+  auto it = std::search(raw.begin(), raw.end(), from.begin(), from.end());
+  bool found = it != raw.end();
+  if (found) std::copy(to.begin(), to.end(), it);
+  writeBytes(folder + "\\.photoeditor_ai", std::vector<uint8_t>(raw.begin(), raw.end()));
+  check(found && ai::loadCache(folder, got) && got.size() == 1, "a cache entry pointing outside its folder is dropped");
+}
+
+void testPathRules(const std::string& dir) {
+  printf("paths from AI agents\n");
+  std::string why, in = dir + "\\rootA", other = dir + "\\rootAB";
+  ensureDir(in);
+  ensureDir(other);
+  std::vector<std::string> none, roots = {in};
+  check(mcpPathAllowed(dir + "\\a.jpg", none, why), "a local path is allowed");
+  check(!mcpPathAllowed("\\\\192.0.2.1\\s\\a.jpg", none, why) && !mcpPathAllowed("//192.0.2.1/s/a.jpg", none, why) &&
+            !mcpPathAllowed("\\\\?\\C:\\a.jpg", none, why) && !mcpPathAllowed("\\\\.\\PhysicalDrive0", none, why),
+        "network shares and device paths are refused");
+  check(!mcpPathAllowed(std::string("C:\\a.txt\0.png", 14), none, why) && !mcpPathAllowed(dir + "\\a.jpg:hidden", none, why),
+        "hidden endings (NUL, file:stream) are refused");
+  check(mcpPathAllowed(in + "\\new\\a.jpg", roots, why) && mcpPathAllowed(in, roots, why), "--root: inside the folder is allowed");
+  check(!mcpPathAllowed(other + "\\a.jpg", roots, why) && !mcpPathAllowed(in + "\\..\\a.jpg", roots, why) &&
+            !mcpPathAllowed("C:\\Windows\\win.ini", roots, why),
+        "--root: everything else is refused");
+}
+
 // The MCP server's activity log, read back the way the app's AI card reads it.
-void testAgentLog() {
+void testAgentLog(const std::string& dir) {
+  setAgentLogDir(dir + "\\agents");  // not the folder a running app is watching
   AgentWatch w;  // not started: poll() reads the folder directly
   std::vector<AgentEvent> fin;
   w.poll(0, fin);
@@ -311,6 +494,7 @@ void testAgentLog() {
         "disconnect is shown and the log file removed");
   w.poll(20, fin);
   check(w.sessions().empty(), "disconnected agent leaves the card after a few seconds");
+  setAgentLogDir("");
   check(agentClientName("codex-mcp-client") == "Codex" && agentClientName("Visual Studio Code") == "VS Code",
         "MCP client names are shown by product name");
 }
@@ -522,20 +706,39 @@ void testAiGen(const std::string& dir) {
   check(!runGen(in, out) && !out.err.empty(), "a text-only model is refused for photo edits");
   setGenHook(nullptr);
 
-  // Cancel: a model-list download stops at once (closing the app must not wait on the network),
-  // and a cancel made before the worker runs is not lost.
+  // Cancel: a download stops at once (closing the app must not wait on the network), and a cancel
+  // made before the worker runs is not lost. The "server" is a local socket that never answers.
   {
-    orouter::resetCancel(orouter::kModelList);
-    std::vector<orouter::Model> ms2;
+    WSADATA wd;
+    WSAStartup(MAKEWORD(2, 2), &wd);
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in sa = {};
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int len = sizeof(sa);
+    bool up = bind(ls, (sockaddr*)&sa, sizeof(sa)) == 0 && listen(ls, 4) == 0 && getsockname(ls, (sockaddr*)&sa, &len) == 0;
+    HttpRequest hr;
+    hr.url = "https://127.0.0.1:" + std::to_string(ntohs(sa.sin_port)) + "/models";
+    HttpCancel hc;
+    hc.reset();
+    bool got = true;
+    int status = 0;
+    long long length = 0;
     std::string e2;
     auto t0 = std::chrono::steady_clock::now();
-    std::thread th([&] { orouter::fetchModels(ms2, e2); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(60));
-    orouter::cancel(orouter::kModelList);
+    std::thread th([&] { got = httpRun(hr, hc, [](const char*, size_t) { return true; }, status, length, e2); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    hc.cancel();
     th.join();
     double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    printf("  (model list cancelled after %.2f s)\n", s);
-    check(s < 3.0, "cancelling the model list returns within seconds");
+    printf("  (request cancelled after %.2f s: %s)\n", s, e2.c_str());
+    check(up && !got && e2 == "cancelled" && s < 3.0, "cancelling a request that hangs returns at once");
+    HttpRequest plain;
+    plain.url = "http://127.0.0.1:" + std::to_string(ntohs(sa.sin_port)) + "/";
+    hc.reset();
+    check(!httpRun(plain, hc, [](const char*, size_t) { return true; }, status, length, e2), "unencrypted http is refused");
+    closesocket(ls);
+    WSACleanup();
     orouter::resetCancel(orouter::kGenerate);
     orouter::cancel(orouter::kGenerate);  // pressed before the request went out
     orouter::Result r2;
@@ -546,7 +749,6 @@ void testAiGen(const std::string& dir) {
     bool sent = orouter::generate("sk-or-v1-test-not-a-real-key-0000", rq2, r2, e3);
     check(!sent && e3 == "cancelled", "a cancel pressed before the request goes out is kept");
     orouter::resetCancel(orouter::kGenerate);
-    orouter::resetCancel(orouter::kModelList);
   }
   // Real lists saved from openrouter.ai, when the tester put them in the folder.
   std::string ri, rp;
@@ -736,15 +938,37 @@ void testUpdater(const std::string& dir) {
         "an update never overwrites settings or presets");
   ReleaseInfo r;
   std::string err;
-  const char* feed =
-      "{\"tag_name\":\"v1.3.0\",\"html_url\":\"https://github.com/Godpoom/circle-room/releases/tag/v1.3.0\","
-      "\"body\":\"## New\\n- **Batch** edit\",\"assets\":[{\"name\":\"CircleRoom_Lite.zip\",\"size\":10,"
-      "\"browser_download_url\":\"https://x/lite.zip\"},{\"name\":\"CircleRoom_Portable.zip\",\"size\":20,"
-      "\"browser_download_url\":\"https://x/full.zip\"},{\"name\":\"SHA256SUMS.txt\",\"browser_download_url\":\"https://x/s\"}]}";
-  check(parseRelease(feed, false, r, err) && r.version == "1.3.0" && r.assetUrl == "https://x/full.zip" &&
-            r.assetSize == 20 && r.sumsUrl == "https://x/s" && r.notes.find("Batch edit") != std::string::npos,
+  const std::string dl = "https://github.com/Godpoom/circle-room/releases/download/v1.3.0/";
+  auto feedFrom = [](const std::string& base) {
+    auto asset = [&](const char* name, int size) {
+      return "{\"name\":\"" + std::string(name) + "\",\"size\":" + std::to_string(size) + ",\"browser_download_url\":\"" + base + name +
+             "\"}";
+    };
+    return "{\"tag_name\":\"v1.3.0\",\"html_url\":\"https://github.com/Godpoom/circle-room/releases/tag/v1.3.0\","
+           "\"body\":\"## New\\n- **Batch** edit\",\"assets\":[" +
+           asset("CircleRoom_Lite.zip", 10) + "," + asset("CircleRoom_Portable.zip", 20) + "," + asset("SHA256SUMS.txt", 9) + "]}";
+  };
+  const std::string feed = feedFrom(dl);
+  check(parseRelease(feed, false, r, err) && r.version == "1.3.0" && r.assetUrl == dl + "CircleRoom_Portable.zip" &&
+            r.assetSize == 20 && r.sumsUrl == dl + "SHA256SUMS.txt" && r.notes.find("Batch edit") != std::string::npos,
         "release info picks the Portable zip for the full build");
-  check(parseRelease(feed, true, r, err) && r.assetUrl == "https://x/lite.zip", "and the Lite zip for Lite");
+  check(parseRelease(feed, true, r, err) && r.assetUrl == dl + "CircleRoom_Lite.zip", "and the Lite zip for Lite");
+  bool foreign = false;
+  for (const char* base : {"https://evil.example/", "http://github.com/Godpoom/circle-room/releases/download/v1.3.0/",
+                           "https://github.com/someone/circle-room/releases/download/v1.3.0/", "http://127.0.0.1:8000/"}) {
+    ReleaseInfo q;
+    if (parseRelease(feedFrom(base), false, q, err) && !q.assetUrl.empty()) foreign = true;
+  }
+  check(!foreign, "a download address outside this project's GitHub releases is refused");
+  check(releaseFileUrl(dl + "a.zip", "a.zip") && !releaseFileUrl(dl + "../../../x/a.zip", "a.zip") &&
+            !releaseFileUrl(dl + "a.zip?x=1", "a.zip") && !releaseFileUrl("https://github.com@evil.example/a.zip", "a.zip"),
+        "release addresses are matched exactly");
+  const std::string h1(64, 'a'), h2(64, 'B');
+  check(sumFor(h1 + "  a.zip\n" + h2 + " *b.zip\r\n", "b.zip") == std::string(64, 'b') && sumFor(h1 + "  xa.zip\n", "a.zip").empty() &&
+            sumFor("abc  a.zip\n", "a.zip").empty(),
+        "SHA256SUMS.txt: the right line, whole names and full hashes only");
+  check(!zipEntryPath("CircleRoom/NUL", rel) && !zipEntryPath("CircleRoom/ai/con.txt", rel) && !zipEntryPath("CircleRoom/a:b", rel),
+        "zip entries named after Windows devices are refused");
   check(!parseRelease("{\"tag_name\":\"v1.3.0; rm\"}", false, r, err), "a malformed version is refused");
   std::string zp = dir + "\\upd.zip";
   std::vector<uint8_t> zb = storedZip({{"CircleRoom/CircleRoom.exe", "new exe"}, {"CircleRoom/ai/m.onnx", "model"}});
@@ -774,7 +998,11 @@ int runSelfTest(const std::vector<std::string>& args) {
   testStrokes();
   testPaths(dir);
   testWrites(dir);
-  testAgentLog();
+  testAgentLog(dir);
+  testHostileImages(dir);
+  testHostileSvg(dir);
+  testHostileText(dir);
+  testPathRules(dir);
   testUpdater(dir);
   testRaw(dir);
   testFontSamples(dir);

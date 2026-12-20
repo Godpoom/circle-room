@@ -8,8 +8,8 @@
 
 > **Download:** https://godpoom.github.io/circle-room/ (or the [Releases](../../releases) page). Get `CircleRoom_Portable.zip` (with AI) or `CircleRoom_Lite.zip` (2.4 MB, no AI), unzip, and run `CircleRoom.exe`. Windows 10/11, 64-bit. No installer, no account.
 >
-> **Safety check:** VirusTotal scanned `CircleRoom.exe` 1.3.5: **0/71** ([report](https://www.virustotal.com/gui/file/5792b18b2a7ea232b217771f28a4989b89228e8e8bbfb26ecb8d6e4c4caa4bf7))
-> SHA-256 of `CircleRoom.exe`: `5792b18b2a7ea232b217771f28a4989b89228e8e8bbfb26ecb8d6e4c4caa4bf7`. Check yours with `Get-FileHash .\CircleRoom.exe`, and feel free to scan your download yourself.
+> **Safety check:** VirusTotal scanned `CircleRoom.exe` 1.3.6: **0/69** ([report](https://www.virustotal.com/gui/file/8022ef45f8bdaa5b1e2256b64f964243cd885db659026c76d14a33b1ac5918f9))
+> SHA-256 of `CircleRoom.exe`: `8022ef45f8bdaa5b1e2256b64f964243cd885db659026c76d14a33b1ac5918f9`. Check yours with `Get-FileHash .\CircleRoom.exe`, and feel free to scan your download yourself.
 
 **Other ways to install:**
 - **Scoop:** `scoop bucket add circleroom https://github.com/Godpoom/circle-room` then `scoop install circleroom`
@@ -27,12 +27,14 @@ Circle Room fits if you searched for any of these:
 - letting **Claude, ChatGPT Codex, Cursor or Gemini edit photos** through MCP
 - a photo editor in **Thai** (โปรแกรมแต่งรูปฟรี ภาษาไทย)
 
+> **New in 1.3.6:** a security and reliability update, recommended for everyone: many fixes for edits, layers and paid AI results that could get lost, stricter checks on in-app updates, hostile images and SVGs no longer crash the app, and AI agents can be limited to the folders you choose (`--root`).
+>
 > **New in 1.3.5:** text and vector layers, about 110 fonts (32 Thai), Make your font, a blank canvas start, optional AI generate through OpenRouter with your own key (credit and price shown), steadier and faster, open source under MIT, and installs through Scoop or as a Claude Desktop bundle. Plus a small Easter egg hidden somewhere in the app 🥚
 
 ## Highlights
 - **Light on your PC:** a 3 MB exe that uses about 12–20 MB of RAM with a 24 MP photo open, and 0% CPU when idle. Every slider renders on the GPU.
 - **AI that runs on your computer:** no cloud, no sign-up, nothing uploaded. Models load only while they work, then free their memory.
-- **Optional generative AI (OpenRouter):** with your own key, edit an area by prompt, remove or move people, rebuild blown highlights or create new pictures, with the model you choose (free ones are marked). Only this tool goes online, and only when you press Generate.
+- **Optional generative AI (OpenRouter):** with your own key, edit an area by prompt, remove or move people, rebuild blown highlights or create new pictures, with the model you choose (free ones are marked). Your photo and prompt are sent only when you press Generate; opening the tool only fetches the list of models and prices (and your credit, if you saved a key). The once-a-day update check is the app's only other connection, and you can turn it off.
 - **AI Cull:** scores a whole folder (sharpness, closed eyes, exposure, composition, duplicates) and picks the best shots, about 30 photos per second.
 - **Auto edit:** recognises the scene (portrait, sunset, food, night...) and edits to match, for one photo or a whole folder at once.
 - **Magic eraser:** paint over people, wires or litter and AI fills in the background.
@@ -53,7 +55,7 @@ Made by **IAMPOOM**, who also built **Circle Zone**, a small Thai/English langua
 - [All work on Hugging Face](https://huggingface.co/IAMPOOM)
 
 ## Getting started
-- Run `CircleRoom.exe`, then click the frame in the middle (or the folder button at the top), or drag a photo into the window. Supports JPEG, PNG (including 16-bit), BMP, TGA, PSD, GIF and camera RAW (see below).
+- Run `CircleRoom.exe`, then click the frame in the middle (or the folder button at the top), or drag a photo into the window. Supports JPEG, PNG (including 16-bit), BMP, TGA, PSD and camera RAW (see below).
 - The first launch starts a 12-step tour that highlights each part of the screen. Replay it any time with the **?** button or F1.
 - **EN / TH** at the top right switches the language. **Aa** changes the text size (85–150%).
 - Edits never touch the original. They are saved as `photo.jpg.pedit` next to the photo and come back when you reopen it.
@@ -282,7 +284,7 @@ Pure white (255) has no data left; lowering highlights or exposure only turns it
 - When it starts, Circle Room asks GitHub whether there is a newer version (at most once a day; a plain request with nothing about you or your photos). If there is, you get a message and an orange **Update x.y.z** button at the top right.
 - Click it to see what's new, then **Update now**. It downloads the zip that matches your build (Portable or Lite) with a progress bar; then click **Restart now** (or later: the next start uses the new version).
 - Safety:
-  - Downloads only over HTTPS from this project's GitHub releases.
+  - Downloads only over HTTPS from this project's GitHub releases: any other address, or a redirect to another site, is refused.
   - The zip must match the SHA-256 in the release's `SHA256SUMS.txt`, or nothing is installed.
   - Every file in the zip is CRC-checked, and names that try to escape the program folder are refused.
 - Only changed files are replaced. New files are fully unpacked to a staging folder first, then swapped in at once; if any step fails, everything rolls back to the current version. Replaced files are removed on the next start.
@@ -372,10 +374,12 @@ Circle Room is open source under the **[MIT License](LICENSE)**: use, change and
 ## Safety of the files you open
 Photos, `.pedit` files, caches and thumbnails may come from someone else or be damaged, so they are always checked before use:
 - **Caches / thumbnails:** entry counts, sizes and offsets are checked against the real file size before allocating memory; damaged ones are re-analysed.
-- **Images:** files claiming more than 500 megapixels or a side over 131,072 px are refused before allocating memory.
+- **Images:** files claiming more than 500 megapixels or a side over 131,072 px are refused before allocating memory, and compressed data that unpacks to more than its header says is refused too. GIF files are not opened.
+- **SVG and zip files:** nesting, path counts, dash patterns and unpacked sizes are limited, so a tiny file cannot hang or crash the app.
 - **`.pedit`:** NaN, infinite and out-of-range values are clamped; crops are kept inside the photo; strokes and points are capped; files over 32 MB are ignored.
-- **Layers:** only local image files open. Network shares (`\\host\share`) are refused, because opening them sends your Windows credentials to that machine.
-- **DLLs:** ONNX Runtime and its dependencies load only from `ai\` and System32, never from the current folder or PATH.
+- **Layers:** only local image files open. Network shares (`\\host\share`) and links that lead to one are refused, because opening them sends your Windows credentials to that machine. A network drive you mapped yourself (such as `Z:`) counts as local.
+- **AI agents (MCP):** every path an agent gives gets the same check. Add `--root "D:\Photos"` after `--mcp` (repeat it for more folders) to limit an agent to those folders.
+- **DLLs:** ONNX Runtime and its dependencies load only from `ai\` and System32, never from the program folder, the current folder or PATH.
 - **Writing files:** `.pedit` files and exports are written to a temporary file first and swapped in when complete, so a full disk or power cut never corrupts the old file.
 - Check it yourself with `CircleRoom.exe --selftest`, which builds many damaged or tampered files and checks the program refuses them without crashing.
 
@@ -396,5 +400,5 @@ Photos, `.pedit` files, caches and thumbnails may come from someone else or be d
   - Small specular highlights (catchlights, glints on water) are deliberately left white.
   - Colour comes from the area's edge, so a warm edge (an evening sky) gives a warm result.
   - It uses about 560 MB of RAM for a few seconds, then frees it all.
-- **Bitdefender:** if the build fails with `Permission denied`, Bitdefender is scanning or blocking the overwrite of `CircleRoom.exe`. Add the project folder and `%TEMP%\circleroom_build` to its exclusions, or wait for the scan to finish.
+- **Bitdefender:** if the build fails with `Permission denied`, Bitdefender is scanning or blocking the overwrite of `CircleRoom.exe`. Add the project folder and `%TEMP%\darkroom_build` to its exclusions, or wait for the scan to finish.
 - The Visual C++ Runtime (already on most Windows PCs) is needed for ONNX Runtime; without it, AI Cull falls back to the non-model scores.

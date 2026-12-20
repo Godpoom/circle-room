@@ -17,7 +17,8 @@ std::vector<std::string> listStyleFiles() { return listFiles(stylesDir(), ".lrs"
 
 bool StyleSet::save(const std::string& file) const {
   ensureDir(dirOf(file));
-  FILE* f = ufopen(file, "wb");
+  std::string tmp = file + ".tmp";  // a full disk must not destroy the style being replaced
+  FILE* f = ufopen(tmp, "wb");
   if (!f) return false;
   uint32_t n = (uint32_t)refs.size(), nl = (uint32_t)name.size();
   bool ok = fwrite(kStyleMagic, 1, 4, f) == 4 && fwrite(&nl, 4, 1, f) == 1 && fwrite(name.data(), 1, nl, f) == nl &&
@@ -28,33 +29,46 @@ bool StyleSet::save(const std::string& file) const {
     ok = ok && fwrite(&pl, 4, 1, f) == 1 && fwrite(r.path.data(), 1, pl, f) == pl && fwrite(&ai, 1, 1, f) == 1 &&
          fwrite(r.emb, sizeof(r.emb), 1, f) == 1 && fwrite(&r.tone, sizeof(r.tone), 1, f) == 1;
   }
-  return (fclose(f) == 0) && ok;
+  ok = (fclose(f) == 0) && ok && replaceFileU(tmp, file);
+  if (!ok) deleteFileU(tmp);
+  return ok;
 }
 
+static bool finite(const float* v, size_t n) {
+  for (size_t i = 0; i < n; i++)
+    if (!std::isfinite(v[i])) return false;
+  return true;
+}
+
+// Style files get shared, so nothing in them is trusted.
 bool StyleSet::load(const std::string& file) {
+  unsigned long long size = 0;
+  long long mtime = 0;
+  if (!fileInfo(file, size, mtime) || size > (64u << 20)) return false;
   std::vector<unsigned char> b;
   if (!readFileBytes(file, b) || b.size() < 12 || std::memcmp(b.data(), kStyleMagic, 4) != 0) return false;
   size_t o = 4;
   auto rd = [&](void* d, size_t n) {
-    if (o + n > b.size()) return false;
+    if (n > b.size() - o) return false;
     std::memcpy(d, &b[o], n);
     o += n;
     return true;
   };
   uint32_t nl = 0, n = 0;
-  if (!rd(&nl, 4) || nl > 1024 || o + nl > b.size()) return false;
+  if (!rd(&nl, 4) || nl > 1024 || nl > b.size() - o) return false;
   name.assign((const char*)&b[o], nl);
   o += nl;
-  if (!rd(&n, 4) || n > 10000) return false;
+  if (!rd(&n, 4) || n == 0 || n > 10000) return false;
   refs.clear();
   for (uint32_t i = 0; i < n; i++) {
     StyleRef r;
     uint32_t pl = 0;
     uint8_t ai = 0;
-    if (!rd(&pl, 4) || pl > 4096 || o + pl > b.size()) return false;
+    if (!rd(&pl, 4) || pl > 4096 || pl > b.size() - o) return false;
     r.path.assign((const char*)&b[o], pl);
     o += pl;
     if (!rd(&ai, 1) || !rd(r.emb, sizeof(r.emb)) || !rd(&r.tone, sizeof(r.tone))) return false;
+    if (!finite(r.emb, kEmbDim) || !finite(r.tone.v, kToneDim)) return false;
     r.hasAi = ai != 0;
     refs.push_back(r);
   }
@@ -223,6 +237,10 @@ StyleResult solveToTarget(Renderer& renderer, const ToneSig& target, const EditP
 StyleResult solveStyle(Renderer& renderer, const StyleSet& set, const float* emb, const EditParams& base, unsigned groups) {
   auto t0 = std::chrono::steady_clock::now();
   StyleResult res;
+  if (set.refs.empty()) {  // nothing to match: leave the photo as it is
+    res.params = base;
+    return res;
+  }
   Ctx c;
   c.r = &renderer;
   copyGeometry(c.p, base);

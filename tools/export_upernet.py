@@ -6,9 +6,13 @@ SegFormer, so the app keeps its memory use and its post-processing unchanged. H 
 (multiples of 32). The fp32 graph is written here; tools/fp16_onnx.py halves it afterwards.
 
 Needs torch, transformers, onnx and onnxscript.
-Usage: python export_upernet.py <hf-model-id> <out.onnx>
-   e.g. python export_upernet.py openmmlab/upernet-convnext-small ai/upernet_convnext_s_fp32.onnx
+The model is pinned to one commit and read as safetensors only: a .bin checkpoint is a pickle,
+which can run code while loading.
+
+Usage: python export_upernet.py <hf-model-id> <40-character commit> <out.onnx>
+   e.g. python export_upernet.py openmmlab/upernet-convnext-tiny 876ffc56b819a829448f7e81e9f8606deef6fb65 upernet_fp32.onnx
 """
+import re
 import sys
 
 import torch
@@ -64,8 +68,14 @@ class QuarterLogits(torch.nn.Module):
 
 
 def main():
-    model_id, out = sys.argv[1], sys.argv[2]
-    m = UperNetForSemanticSegmentation.from_pretrained(model_id, use_safetensors=None).eval()
+    if len(sys.argv) != 4 or not re.fullmatch(r"[0-9a-f]{40}", sys.argv[2]):
+        sys.exit(__doc__)
+    model_id, revision, out = sys.argv[1:]
+
+    def load():
+        return UperNetForSemanticSegmentation.from_pretrained(model_id, revision=revision, use_safetensors=True).eval()
+
+    m = load()
     w = QuarterLogits(m).eval()
     x = torch.randn(1, 3, 480, 640)
     with torch.no_grad():
@@ -73,7 +83,7 @@ def main():
         print("swapped pools:", swap_pools(m))
         for shape in [(1, 3, 480, 640), (1, 3, 640, 448), (1, 3, 352, 640)]:
             t = torch.randn(*shape)
-            m2 = UperNetForSemanticSegmentation.from_pretrained(model_id).eval()
+            m2 = load()
             diff = (QuarterLogits(m2)(t) - w(t)).abs().max().item()
             print("pool swap check", shape, "max |diff|", f"{diff:.2e}")
     print("logits", tuple(ref.shape))

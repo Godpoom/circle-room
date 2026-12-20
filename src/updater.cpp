@@ -8,7 +8,6 @@
 #endif
 #include <windows.h>
 #include <bcrypt.h>
-#include <winhttp.h>
 
 #include <algorithm>
 #include <mutex>
@@ -26,122 +25,56 @@ namespace {
 const char* kFeed = "https://api.github.com/repos/Godpoom/circle-room/releases/latest";
 const char* kSums = "SHA256SUMS.txt";
 
-// The request in flight, so shutdown() can abort a stalled download at once.
-std::mutex g_reqM;
-HINTERNET g_req = nullptr;
+const char* kFiles = "https://github.com/Godpoom/circle-room/releases/download/";
+const long long kMaxDownload = 1500LL << 20;  // the Portable zip is about 400 MB
+const uint32_t kMaxEntry = 256u << 20;        // the largest model is about 115 MB
+// Held while an update is being installed, so a second Circle Room neither installs nor tidies up.
+const wchar_t* kBusyMutex = L"Local\\CircleRoomUpdate";
 
-bool localHost(const std::wstring& h) { return h == L"127.0.0.1" || h == L"localhost"; }
+// GitHub serves release files from its own storage hosts.
+bool githubHost(const std::string& h) {
+  const std::string tail = ".githubusercontent.com";
+  return h == "github.com" || h == "api.github.com" ||
+         (h.size() > tail.size() && h.compare(h.size() - tail.size(), tail.size(), tail) == 0);
+}
 
-// GET into memory (body) or into a file. Plain http only for a local test server.
-bool httpGet(const std::string& url, std::string* body, const std::string& file, size_t maxBody,
-             std::atomic<long long>* got, std::atomic<long long>* total, std::atomic<bool>& cancel, std::string& err) {
-  std::wstring w = utf8ToWide(url);
-  wchar_t host[256], path[2048], extra[2048];
-  URL_COMPONENTS uc;
-  std::memset(&uc, 0, sizeof(uc));
-  uc.dwStructSize = sizeof(uc);
-  uc.lpszHostName = host;
-  uc.dwHostNameLength = 256;
-  uc.lpszUrlPath = path;
-  uc.dwUrlPathLength = 2048;
-  uc.lpszExtraInfo = extra;
-  uc.dwExtraInfoLength = 2048;
-  if (!WinHttpCrackUrl(w.c_str(), 0, 0, &uc)) {
-    err = "!network bad address";
+// GET into memory (body) or into a file.
+bool httpGet(const std::string& url, std::string* body, const std::string& file, long long maxBytes,
+             std::atomic<long long>* got, std::atomic<long long>* total, HttpCancel& cancel, std::string& err) {
+  HttpRequest rq;
+  rq.url = url;
+  rq.agent = std::string("CircleRoom-Updater/") + CR_VERSION_STR;
+  rq.headers = "Accept: application/vnd.github+json, application/octet-stream, */*\r\n";
+  rq.maxBytes = maxBytes;
+  rq.redirectOk = githubHost;
+#ifdef CIRCLEROOM_TEST_FEED
+  rq.allowLocalHttp = true;
+#endif
+  FILE* out = file.empty() ? nullptr : ufopen(file, "wb");
+  if (!file.empty() && !out) {
+    err = "!nowrite";
     return false;
   }
-  bool https = uc.nScheme == INTERNET_SCHEME_HTTPS;
-  std::wstring h(host, uc.dwHostNameLength);
-  if (!https && !localHost(h)) {
-    err = "!network refusing plain http";
-    return false;
-  }
-  std::wstring agent = utf8ToWide(std::string("CircleRoom-Updater/") + CR_VERSION_STR);
-  HINTERNET ses = WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!ses) ses = WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!ses) {
-    err = "!network " + std::to_string(GetLastError());
-    return false;
-  }
-  WinHttpSetTimeouts(ses, 10000, 10000, 15000, 20000);
-  HINTERNET con = WinHttpConnect(ses, h.c_str(), uc.nPort, 0);
-  std::wstring obj = std::wstring(path, uc.dwUrlPathLength) + std::wstring(extra, uc.dwExtraInfoLength);
-  HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", obj.c_str(), nullptr, WINHTTP_NO_REFERER,
-                                           WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0)
-                      : nullptr;
-  {
-    std::lock_guard<std::mutex> lk(g_reqM);
-    g_req = req;
-  }
-  bool ok = false;
-  FILE* out = nullptr;
-  if (req && !cancel) {
-    const wchar_t* hdr = L"Accept: application/vnd.github+json, application/octet-stream, */*\r\n";
-    if (WinHttpSendRequest(req, hdr, (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(req, nullptr)) {
-      DWORD status = 0, sz = sizeof(status);
-      WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status,
-                          &sz, WINHTTP_NO_HEADER_INDEX);
-      wchar_t len[32];
-      DWORD lsz = sizeof(len);
-      if (total && WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, len, &lsz,
-                                       WINHTTP_NO_HEADER_INDEX))
-        *total = _wtoi64(len);
-      if (status != 200) {
-        err = "!http " + std::to_string(status);
-      } else {
-        if (!file.empty()) out = ufopen(file, "wb");
-        if (!file.empty() && !out) {
-          err = "!nowrite";
-        } else {
-          std::vector<char> buf(1 << 16);
-          ok = true;
-          for (;;) {
-            if (cancel) {
-              err = "!cancelled";
-              ok = false;
-              break;
-            }
-            DWORD rd = 0;
-            if (!WinHttpReadData(req, buf.data(), (DWORD)buf.size(), &rd)) {
-              err = cancel ? "!cancelled" : "!network " + std::to_string(GetLastError());
-              ok = false;
-              break;
-            }
-            if (rd == 0) break;
-            if (out && fwrite(buf.data(), 1, rd, out) != rd) {
-              err = "!nowrite";
-              ok = false;
-              break;
-            }
-            if (body) {
-              if (body->size() + rd > maxBody) {
-                err = "!network response too large";
-                ok = false;
-                break;
-              }
-              body->append(buf.data(), rd);
-            }
-            if (got) *got += rd;
-          }
-        }
-      }
-    } else {
-      err = cancel ? "!cancelled" : "!network " + std::to_string(GetLastError());
-    }
-  } else if (!req) {
-    err = "!network " + std::to_string(GetLastError());
-  }
+  int status = 0;
+  long long length = -1;
+  std::string e;
+  bool ok = httpRun(rq, cancel, [&](const char* d, size_t n) {
+    if (status != 200) return true;
+    if (total && length > 0) *total = length;
+    if (out && fwrite(d, 1, n, out) != n) return false;
+    if (body) body->append(d, n);
+    if (got) *got += (long long)n;
+    return true;
+  }, status, length, e);
   if (out && fclose(out) != 0 && ok) {
     ok = false;
-    err = "!nowrite";
+    e = "stopped";
   }
-  {
-    std::lock_guard<std::mutex> lk(g_reqM);
-    if (g_req == req && req) WinHttpCloseHandle(req);
-    g_req = nullptr;
+  if (ok && status != 200) {
+    err = "!http " + std::to_string(status);
+    return false;
   }
-  if (con) WinHttpCloseHandle(con);
-  WinHttpCloseHandle(ses);
+  if (!ok) err = e == "cancelled" ? "!cancelled" : e == "stopped" ? "!nowrite" : e.compare(0, 7, "network") == 0 ? "!" + e : "!network " + e;
   return ok;
 }
 
@@ -173,14 +106,36 @@ std::string plainNotes(const std::string& md) {
   return out;
 }
 
+// A symbolic link or junction. (Not any reparse point: OneDrive marks its ordinary files with those.)
+bool isLink(const std::string& path) {
+  WIN32_FIND_DATAW fd;
+  HANDLE f = FindFirstFileW(utf8ToWide(path).c_str(), &fd);
+  if (f == INVALID_HANDLE_VALUE) return false;
+  FindClose(f);
+  return (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+         (fd.dwReserved0 == IO_REPARSE_TAG_SYMLINK || fd.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT);
+}
+
+// Whether rel, below dir, passes through a link to somewhere else.
+bool throughLink(const std::string& dir, const std::string& rel) {
+  for (size_t e = rel.find('\\');; e = rel.find('\\', e + 1)) {
+    if (isLink(dir + "\\" + rel.substr(0, e))) return true;
+    if (e == std::string::npos) return false;
+  }
+}
+
 bool mkdirs(const std::string& dir) {
   if (dir.size() < 3 || isDirectory(dir)) return true;
   if (!mkdirs(dirOf(dir))) return false;
   return ensureDir(dir) || isDirectory(dir);
 }
 
-// Deletes a folder we own (the staging area), files first.
+// Deletes a folder we own (the staging area), files first. Links are removed, never followed.
 void removeTree(const std::string& dir) {
+  if (isLink(dir)) {
+    if (!RemoveDirectoryW(utf8ToWide(dir).c_str())) DeleteFileW(utf8ToWide(dir).c_str());
+    return;
+  }
   WIN32_FIND_DATAW fd;
   HANDLE f = FindFirstFileW(utf8ToWide(dir + "\\*").c_str(), &fd);
   if (f != INVALID_HANDLE_VALUE) {
@@ -188,8 +143,7 @@ void removeTree(const std::string& dir) {
       std::wstring n = fd.cFileName;
       if (n == L"." || n == L"..") continue;
       std::string p = dir + "\\" + wideToUtf8(n);
-      if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;  // never follow links out
-      if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) removeTree(p);
+      if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || isLink(p)) removeTree(p);
       else {
         SetFileAttributesW(utf8ToWide(p).c_str(), FILE_ATTRIBUTE_NORMAL);
         DeleteFileW(utf8ToWide(p).c_str());
@@ -208,8 +162,9 @@ bool crcOfFile(const std::string& path, uint32_t& crc) {
   crc = 0;
   size_t n;
   while ((n = fread(buf.data(), 1, buf.size(), f)) > 0) crc = crc32Of(buf.data(), n, crc);
+  bool ok = !ferror(f);
   fclose(f);
-  return true;
+  return ok;
 }
 
 uint16_t rd16(const uint8_t* p) { return (uint16_t)(p[0] | p[1] << 8); }
@@ -219,9 +174,43 @@ uint32_t rd32(const uint8_t* p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | 
 
 // ---------------------------------------------------------------- small pieces
 std::string updateFeedUrl() {
+#ifdef CIRCLEROOM_TEST_FEED  // a local fake release; never defined in a build that is published
   wchar_t buf[1024];
-  DWORD n = GetEnvironmentVariableW(L"CIRCLEROOM_UPDATE_FEED", buf, 1024);  // tests: a local fake release
-  return n > 0 && n < 1024 ? wideToUtf8(buf) : std::string(kFeed);
+  DWORD n = GetEnvironmentVariableW(L"CIRCLEROOM_UPDATE_FEED", buf, 1024);
+  if (n > 0 && n < 1024) return wideToUtf8(buf);
+#endif
+  return kFeed;
+}
+
+bool releaseFileUrl(const std::string& url, const std::string& name) {
+#ifdef CIRCLEROOM_TEST_FEED
+  if (url.compare(0, 17, "http://127.0.0.1:") == 0) return true;
+#endif
+  const std::string pre = kFiles, tail = "/" + name;
+  if (url.size() <= pre.size() + tail.size() || url.compare(0, pre.size(), pre) != 0 ||
+      url.compare(url.size() - tail.size(), tail.size(), tail) != 0)
+    return false;
+  // between them: the tag, as one plain path part
+  std::string tag = url.substr(pre.size(), url.size() - pre.size() - tail.size());
+  return tag.find("..") == std::string::npos &&
+         tag.find_first_not_of("0123456789.-_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") == std::string::npos;
+}
+
+std::string sumFor(const std::string& sums, const std::string& name) {
+  size_t pos = 0;
+  while (pos < sums.size()) {
+    size_t e = sums.find('\n', pos);
+    std::string ln = sums.substr(pos, e == std::string::npos ? std::string::npos : e - pos);
+    pos = e == std::string::npos ? sums.size() : e + 1;
+    while (!ln.empty() && (ln.back() == '\r' || ln.back() == ' ')) ln.pop_back();
+    if (ln.find_first_not_of("0123456789abcdefABCDEF") != 64 || ln[64] != ' ') continue;
+    size_t at = ln.find_first_not_of(" *", 64);
+    if (at == std::string::npos || ln.substr(at) != name) continue;
+    std::string hex = ln.substr(0, 64);
+    for (char& c : hex) c = (char)tolower((unsigned char)c);
+    return hex;
+  }
+  return "";
 }
 
 int compareVersions(const std::string& a, const std::string& b) {
@@ -260,12 +249,14 @@ bool parseRelease(const std::string& text, bool lite, ReleaseInfo& out, std::str
       std::string n = a.str("name");
       if (n == out.assetName) {
         out.assetUrl = a.str("browser_download_url");
-        out.assetSize = (long long)a.num("size", 0);
+        out.assetSize = (long long)std::clamp(a.num("size", 0), 0.0, 1e12);
       } else if (n == kSums) {
         out.sumsUrl = a.str("browser_download_url");
       }
     }
-  if (out.assetUrl.empty() || out.sumsUrl.empty()) {
+  if (!releaseFileUrl(out.assetUrl, out.assetName) || !releaseFileUrl(out.sumsUrl, kSums) || out.assetSize > kMaxDownload) {
+    out.assetUrl.clear();
+    out.sumsUrl.clear();
     err = "!noasset";  // the update can still be downloaded by hand from the release page
     return true;
   }
@@ -283,7 +274,7 @@ bool zipEntryPath(const std::string& name, std::string& rel) {
   while (pos <= r.size()) {
     size_t e = r.find('/', pos);
     std::string part = r.substr(pos, e == std::string::npos ? std::string::npos : e - pos);
-    if (part.empty() || part == "." || part == ".." || part.back() == '.' || part.back() == ' ') return false;
+    if (part.empty() || part == "." || part == ".." || part.back() == '.' || part.back() == ' ' || reservedFileName(part)) return false;
     pos = e == std::string::npos ? r.size() + 1 : e + 1;
   }
   std::replace(r.begin(), r.end(), '/', '\\');
@@ -362,8 +353,9 @@ bool sha256File(const std::string& path, std::string& hex) {
   std::vector<char> buf(1 << 16);
   size_t n;
   while ((n = fread(buf.data(), 1, buf.size(), f)) > 0) s.add(buf.data(), n);
+  bool ok = !ferror(f);
   fclose(f);
-  hex = s.hex();
+  hex = ok ? s.hex() : std::string();
   return !hex.empty();
 }
 
@@ -397,7 +389,7 @@ bool zipList(const std::string& zip, std::vector<ZipEntry>& out, std::string& er
   }
   std::vector<uint8_t> cd(cdSize);
   _fseeki64(f, cdOff, SEEK_SET);
-  ok = fread(cd.data(), 1, cd.size(), f) == cd.size();
+  ok = cdSize > 0 && fread(cd.data(), 1, cd.size(), f) == cd.size();
   fclose(f);
   size_t p = 0;
   for (uint32_t i = 0; ok && i < count; i++) {
@@ -423,14 +415,14 @@ bool zipList(const std::string& zip, std::vector<ZipEntry>& out, std::string& er
 bool zipRead(const std::string& zip, const ZipEntry& z, std::vector<uint8_t>& out, std::string& err) {
   err = "!badzip " + z.name;
   out.clear();
-  if ((z.flags & 1) || (z.method != 0 && z.method != 8) || z.usize > (uint32_t)INT_MAX || z.csize > (uint32_t)INT_MAX ||
+  if ((z.flags & 1) || (z.method != 0 && z.method != 8) || z.usize > kMaxEntry || z.csize > kMaxEntry + (1u << 20) ||
       (z.method == 0 && z.csize != z.usize))
     return false;
   FILE* f = ufopen(zip, "rb");
   if (!f) return false;
   _fseeki64(f, 0, SEEK_END);
   long long size = _ftelli64(f);
-  uint8_t h[30];
+  uint8_t h[30] = {};
   _fseeki64(f, z.offset, SEEK_SET);
   bool ok = fread(h, 1, 30, f) == 30 && rd32(h) == 0x04034b50;
   long long data = (long long)z.offset + 30 + rd16(h + 26) + rd16(h + 28);
@@ -447,12 +439,15 @@ bool zipRead(const std::string& zip, const ZipEntry& z, std::vector<uint8_t>& ou
     out.swap(in);
   } else {
     out.resize(z.usize);
-    if (z.usize > 0) {
+    if (z.usize > 0 && z.csize > 0) {
       int r = stbi_zlib_decode_noheader_buffer((char*)out.data(), (int)z.usize, (const char*)in.data(), (int)in.size());
       if (r != (int)z.usize) {
         out.clear();
         return false;
       }
+    } else if (z.usize > 0) {
+      out.clear();
+      return false;
     }
   }
   if (crc32Of(out.data(), out.size()) != z.crc) {
@@ -487,7 +482,7 @@ void Updater::check(bool manual) {
   poll();
   if (th_.joinable()) return;
   manual_ = manual;
-  cancel_ = false;
+  cancel_.reset();
   done_ = false;
   state_ = Checking;
   th_ = std::thread([this]() { run(false); });
@@ -499,7 +494,7 @@ void Updater::install() {
   if (th_.joinable()) return;
   ReleaseInfo r = latest();
   if (r.assetUrl.empty()) return;
-  cancel_ = false;
+  cancel_.reset();
   done_ = false;
   got_ = 0;
   total_ = r.assetSize;
@@ -515,165 +510,159 @@ void Updater::poll() {
 }
 
 void Updater::shutdown() {
-  cancel_ = true;
-  {
-    std::lock_guard<std::mutex> lk(g_reqM);
-    if (g_req) WinHttpCloseHandle(g_req);  // wakes a read that is waiting on the network
-    g_req = nullptr;
-  }
+  cancel_.cancel();
   if (th_.joinable()) th_.join();
 }
 
 void Updater::run(bool doInstall) {
+  std::string err;
   try {
-    std::string err;
     if (!doInstall) {
       std::string body;
-      if (!httpGet(updateFeedUrl(), &body, "", 2u << 20, nullptr, nullptr, cancel_, err)) {
+      ReleaseInfo r;
+      if (!httpGet(updateFeedUrl(), &body, "", 2 << 20, nullptr, nullptr, cancel_, err) ||
+          !parseRelease(body, liteBuild(), r, err)) {
         fail(err);
       } else {
-        ReleaseInfo r;
-        if (!parseRelease(body, liteBuild(), r, err)) {
-          fail(err);
-        } else {
-          {
-            std::lock_guard<std::mutex> lk(m_);
-            rel_ = r;
-            err_ = err;  // "!noasset": newer, but only by manual download
-          }
-          state_ = compareVersions(r.version, CR_VERSION_STR) > 0 ? Available : UpToDate;
-        }
-      }
-    } else {
-      ReleaseInfo r = latest();
-      const std::string dir = exeDir(), stage = dir + "\\.update";
-      removeTree(stage);  // leftovers of an interrupted attempt
-      std::string zip = stage + "\\" + r.assetName, part = zip + ".part";
-      std::vector<std::pair<std::string, std::string>> files;  // target, staged
-      if (!mkdirs(stage) || !writeTextFile(stage + "\\probe", "x")) {
-        fail("!nowrite");
-      } else if (setHiddenU(stage), !httpGet(r.assetUrl, nullptr, part, 0, &got_, &total_, cancel_, err) ||
-                 !replaceFileU(part, zip)) {
-        fail(err.empty() ? "!nowrite" : err);
-      } else {
-        state_ = Installing;
-        std::string sums, want, have;
-        if (!httpGet(r.sumsUrl, &sums, "", 64 << 10, nullptr, nullptr, cancel_, err)) {
-          fail(err);
-          goto done;
-        }
-        {  // "<64 hex>  CircleRoom_Portable.zip"
-          size_t pos = 0;
-          while (pos < sums.size()) {
-            size_t e = sums.find('\n', pos);
-            std::string ln = sums.substr(pos, e == std::string::npos ? std::string::npos : e - pos);
-            pos = e == std::string::npos ? sums.size() : e + 1;
-            while (!ln.empty() && (ln.back() == '\r' || ln.back() == ' ')) ln.pop_back();
-            size_t sp = ln.find(' ');
-            if (sp == 64 && ln.size() > 66) {
-              std::string name = ln.substr(ln.find_first_not_of(" *", sp));
-              if (name == r.assetName) {
-                want = ln.substr(0, 64);
-                for (char& c : want) c = (char)tolower((unsigned char)c);
-              }
-            }
-          }
-        }
-        if (want.empty() || !sha256File(zip, have) || have != want) {
-          fail("!badhash");
-          goto done;
-        }
-        std::vector<ZipEntry> entries;
-        if (!zipList(zip, entries, err)) {
-          fail(err);
-          goto done;
-        }
-        // Stage every changed file first; nothing in the program folder changes until all are ready.
-        for (const ZipEntry& z : entries) {
-          if (cancel_) {
-            fail("!cancelled");
-            goto done;
-          }
-          if (z.name.empty() || z.name.back() == '/') continue;
-          std::string rel;
-          if (!zipEntryPath(z.name, rel)) {
-            fail("!badzip " + z.name);
-            goto done;
-          }
-          std::string target = dir + "\\" + rel;
-          unsigned long long sz = 0;
-          long long mt = 0;
-          uint32_t crc = 0;
-          if (fileInfo(target, sz, mt) && sz == z.usize && crcOfFile(target, crc) && crc == z.crc) continue;  // unchanged
-          std::vector<uint8_t> data;
-          if (!zipRead(zip, z, data, err)) {
-            fail(err);
-            goto done;
-          }
-          std::string staged = stage + "\\new\\" + rel;
-          FILE* f = (mkdirs(dirOf(staged))) ? ufopen(staged, "wb") : nullptr;
-          bool w = f && (data.empty() || fwrite(data.data(), 1, data.size(), f) == data.size());
-          if (f && fclose(f) != 0) w = false;
-          if (!w) {
-            fail("!nowrite");
-            goto done;
-          }
-          files.push_back({target, staged});
-        }
-        // Swap in: the old file (even the running exe) is renamed aside first; undo all on any failure.
         {
-          struct Moved {
-            std::string target, old;
-          };
-          std::vector<Moved> moved;
-          bool ok = true;
-          unsigned long long tag = GetTickCount64();
-          for (const auto& fl : files) {
-            std::wstring t = utf8ToWide(fl.first);
-            std::string old;
-            if (fileExists(fl.first)) {
-              old = fl.first + "." + std::to_string(tag) + ".old";
-              if (!MoveFileExW(t.c_str(), utf8ToWide(old).c_str(), MOVEFILE_REPLACE_EXISTING)) {
-                ok = false;
-                break;
-              }
-            } else if (!mkdirs(dirOf(fl.first))) {
-              ok = false;
-              break;
-            }
-            if (!MoveFileExW(utf8ToWide(fl.second).c_str(), t.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-              if (!old.empty()) MoveFileExW(utf8ToWide(old).c_str(), t.c_str(), MOVEFILE_REPLACE_EXISTING);
-              ok = false;
-              break;
-            }
-            moved.push_back({fl.first, old});
-          }
-          if (!ok) {
-            for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
-              std::wstring t = utf8ToWide(it->target);
-              DeleteFileW(t.c_str());
-              if (!it->old.empty()) MoveFileExW(utf8ToWide(it->old).c_str(), t.c_str(), MOVEFILE_REPLACE_EXISTING);
-            }
-            fail("!install " + std::to_string(GetLastError()));
-            goto done;
-          }
+          std::lock_guard<std::mutex> lk(m_);
+          rel_ = r;
+          err_ = err;  // "!noasset": newer, but only by manual download
         }
-        deleteFileU(zip);
-        state_ = Ready;
+        state_ = compareVersions(r.version, CR_VERSION_STR) > 0 ? Available : UpToDate;
       }
-    done:;
-      if (state_ != Ready) removeTree(stage);  // a failed or cancelled attempt leaves nothing behind
+      done_ = true;
+      return;
     }
+    const std::string stage = exeDir() + "\\.update";
+    HANDLE busy = CreateMutexW(nullptr, FALSE, kBusyMutex);
+    if (busy && GetLastError() == ERROR_ALREADY_EXISTS) {
+      fail("!install another Circle Room is updating");
+    } else {
+      bool ok = false;
+      try {
+        ok = installFiles(latest(), stage, err);
+      } catch (const std::exception& e) {
+        err = std::string("!install ") + e.what();
+      }
+      if (!ok) removeTree(stage);  // a failed or cancelled attempt leaves nothing behind
+      if (ok) state_ = Ready;
+      else fail(err);
+    }
+    if (busy) CloseHandle(busy);
   } catch (const std::exception& e) {
     fail(std::string("!install ") + e.what());
   }
   done_ = true;
 }
 
+bool Updater::installFiles(const ReleaseInfo& r, const std::string& stage, std::string& err) {
+  const std::string dir = exeDir();
+  removeTree(stage);  // leftovers of an interrupted attempt
+  const std::string zip = stage + "\\" + r.assetName, part = zip + ".part";
+  err = "!nowrite";
+  if (!mkdirs(stage) || !writeTextFile(stage + "\\probe", "x")) return false;
+  setHiddenU(stage);
+
+  // The expected hash first: without it there is no point in downloading the rest.
+  std::string sums, have;
+  if (!httpGet(r.sumsUrl, &sums, "", 64 << 10, nullptr, nullptr, cancel_, err)) return false;
+  const std::string want = sumFor(sums, r.assetName);
+  if (want.empty()) {
+    err = "!badhash";
+    return false;
+  }
+  long long cap = r.assetSize > 0 ? std::min(r.assetSize, kMaxDownload) : kMaxDownload;
+  if (!httpGet(r.assetUrl, nullptr, part, cap, &got_, &total_, cancel_, err)) return false;
+  state_ = Installing;
+  if (!replaceFileU(part, zip)) {
+    err = "!nowrite";
+    return false;
+  }
+  if (!sha256File(zip, have) || have != want) {
+    err = "!badhash";
+    return false;
+  }
+
+  std::vector<ZipEntry> entries;
+  if (!zipList(zip, entries, err)) return false;
+  // Stage every changed file first; nothing in the program folder changes until all are ready.
+  std::vector<std::pair<std::string, std::string>> files;  // target, staged
+  long long unpacked = 0;
+  for (const ZipEntry& z : entries) {
+    if (cancel_.cancelled()) {
+      err = "!cancelled";
+      return false;
+    }
+    if (z.name.empty() || z.name.back() == '/') continue;
+    std::string rel;
+    unpacked += z.usize;
+    if (!zipEntryPath(z.name, rel) || unpacked > 2 * kMaxDownload || throughLink(dir, rel)) {
+      err = "!badzip " + z.name;
+      return false;
+    }
+    std::string target = dir + "\\" + rel;
+    unsigned long long sz = 0;
+    long long mt = 0;
+    uint32_t crc = 0;
+    if (fileInfo(target, sz, mt) && sz == z.usize && crcOfFile(target, crc) && crc == z.crc) continue;  // unchanged
+    std::vector<uint8_t> data;
+    if (!zipRead(zip, z, data, err)) return false;
+    std::string staged = stage + "\\new\\" + rel;
+    FILE* f = mkdirs(dirOf(staged)) ? ufopen(staged, "wb") : nullptr;
+    bool w = f && (data.empty() || fwrite(data.data(), 1, data.size(), f) == data.size());
+    if (f && fclose(f) != 0) w = false;
+    if (!w) {
+      err = "!nowrite";
+      return false;
+    }
+    files.push_back({target, staged});
+  }
+
+  // Swap in: the old file (even the running exe) is renamed aside first; undo all on any failure.
+  struct Moved {
+    std::string target, old;
+  };
+  std::vector<Moved> moved;
+  moved.reserve(files.size());
+  const unsigned long long tag = GetTickCount64() + 100000;  // always 6 digits or more, see cleanupOld
+  DWORD bad = 0;
+  for (const auto& fl : files) {
+    std::wstring t = utf8ToWide(fl.first);
+    std::string old;
+    if (fileExists(fl.first)) {
+      old = fl.first + "." + std::to_string(tag) + ".old";
+      if (!MoveFileExW(t.c_str(), utf8ToWide(old).c_str(), MOVEFILE_REPLACE_EXISTING)) bad = GetLastError() | 0x80000000u;
+    } else if (!mkdirs(dirOf(fl.first))) {
+      bad = GetLastError() | 0x80000000u;
+    }
+    if (bad) break;
+    if (!MoveFileExW(utf8ToWide(fl.second).c_str(), t.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+      bad = GetLastError() | 0x80000000u;
+      if (!old.empty()) MoveFileExW(utf8ToWide(old).c_str(), t.c_str(), MOVEFILE_REPLACE_EXISTING);
+      break;
+    }
+    moved.push_back({fl.first, old});
+  }
+  if (bad) {
+    for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
+      std::wstring t = utf8ToWide(it->target);
+      if (it->old.empty()) DeleteFileW(t.c_str());
+      else MoveFileExW(utf8ToWide(it->old).c_str(), t.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+    err = "!install " + std::to_string(bad & 0x7FFFFFFFu);
+    return false;
+  }
+  deleteFileU(zip);
+  err.clear();
+  return true;
+}
+
 bool Updater::restart(const std::string& reopen) {
   std::wstring exe = utf8ToWide(exeDir() + "\\CircleRoom.exe");
   std::wstring cmd = L"\"" + exe + L"\"";
-  if (!reopen.empty()) cmd += L" \"" + utf8ToWide(reopen) + L"\"";
+  if (!reopen.empty() && reopen.find('"') == std::string::npos)
+    cmd += L" \"" + utf8ToWide(reopen) + (reopen.back() == '\\' ? L"\\\"" : L"\"");  // "C:\" would escape the quote
   STARTUPINFOW si;
   std::memset(&si, 0, sizeof(si));
   si.cb = sizeof(si);
@@ -685,17 +674,38 @@ bool Updater::restart(const std::string& reopen) {
   return true;
 }
 
+// "name.123456.old", the way installFiles() renames: the user's own *.old files are left alone.
+static bool ourOldFile(const std::wstring& n) {
+  if (n.size() < 12 || _wcsicmp(n.c_str() + n.size() - 4, L".old") != 0) return false;
+  size_t e = n.size() - 4, b = e;
+  while (b > 0 && n[b - 1] >= L'0' && n[b - 1] <= L'9') b--;
+  return e - b >= 6 && b > 1 && n[b - 1] == L'.';
+}
+
+static void removeOldIn(const std::string& d, int depth) {
+  WIN32_FIND_DATAW fd;
+  HANDLE f = FindFirstFileW(utf8ToWide(d + "\\*").c_str(), &fd);
+  if (f == INVALID_HANDLE_VALUE) return;
+  do {
+    std::wstring n = fd.cFileName;
+    if (n == L"." || n == L"..") continue;
+    std::string p = d + "\\" + wideToUtf8(n);
+    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+      if (ourOldFile(n)) DeleteFileW(utf8ToWide(p).c_str());
+    } else if (depth > 0 && !isLink(p)) {
+      removeOldIn(p, depth - 1);
+    }
+  } while (FindNextFileW(f, &fd));
+  FindClose(f);
+}
+
 void Updater::cleanupOld() {
+  if (HANDLE busy = OpenMutexW(SYNCHRONIZE, FALSE, kBusyMutex)) {  // another window is installing right now
+    CloseHandle(busy);
+    return;
+  }
   std::string dir = exeDir();
   if (isDirectory(dir + "\\.update")) removeTree(dir + "\\.update");
-  for (const char* sub : {"", "\\ai", "\\LICENSES"}) {
-    std::string d = dir + sub;
-    WIN32_FIND_DATAW fd;
-    HANDLE f = FindFirstFileW(utf8ToWide(d + "\\*.old").c_str(), &fd);
-    if (f == INVALID_HANDLE_VALUE) continue;
-    do {
-      if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) DeleteFileW(utf8ToWide(d + "\\" + wideToUtf8(fd.cFileName)).c_str());
-    } while (FindNextFileW(f, &fd));
-    FindClose(f);
-  }
+  removeOldIn(dir, 0);
+  for (const char* sub : {"\\ai", "\\LICENSES", "\\fonts"}) removeOldIn(dir + sub, 3);
 }

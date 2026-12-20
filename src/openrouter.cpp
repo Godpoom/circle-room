@@ -4,7 +4,6 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <wincrypt.h>
-#include <winhttp.h>
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +12,7 @@
 #include <mutex>
 #include <thread>
 
+#include "http_client.h"
 #include "mcp_json.h"
 #include "platform_win.h"
 #include "version.h"
@@ -29,89 +29,59 @@ std::string appDir() {
   return d;
 }
 
-// Requests in flight, per job, so cancel() can close them (closing wakes a blocked send / read).
-// The flags are reset by resetCancel() on the UI thread before a job starts, never by the job:
+// One per job. Reset by resetCancel() on the UI thread before a job starts, never by the job:
 // a Cancel pressed right after Generate can then never be lost.
-std::mutex g_reqM;
-struct Live {
-  HINTERNET h;
-  int job;
-};
-std::vector<Live> g_live;
-std::atomic<bool> g_cancel[2] = {{false}, {false}};
+HttpCancel g_cancel[2];
 
-// HTTPS only. body: request body for POST (empty = GET). Returns false on network errors;
-// status holds the HTTP status otherwise.
-bool https(const wchar_t* method, const std::wstring& host, const std::wstring& path, const std::string& headers,
-           const std::string& body, std::string& resp, int& status, int receiveMs, std::string& err, int job) {
-  std::atomic<bool>& cancelled = g_cancel[job];
+const char* kApi = "https://openrouter.ai";
+
+// path: below https://openrouter.ai. body: for POST (null = GET). Returns false on network
+// errors; status holds the HTTP status otherwise. Redirects are never followed: the headers may
+// carry the key.
+bool https(const std::string& path, const std::string& headers, const std::string* body, std::string& resp, int& status,
+           int receiveMs, long long maxBytes, std::string& err, Job job) {
   resp.clear();
-  status = 0;
-  std::wstring agent = utf8ToWide(std::string("CircleRoom/") + CR_VERSION_STR);
-  HINTERNET ses = WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!ses) ses = WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!ses) {
-    err = "network unavailable";
-    return false;
-  }
-  WinHttpSetTimeouts(ses, 15000, 15000, 60000, receiveMs);
-  HINTERNET con = WinHttpConnect(ses, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
-  HINTERNET req = con ? WinHttpOpenRequest(con, method, path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                           WINHTTP_FLAG_SECURE)
-                      : nullptr;
-  if (req) {
-    std::lock_guard<std::mutex> lk(g_reqM);
-    g_live.push_back({req, job});
-  }
-  bool ok = false;
-  if (req && !cancelled) {
-    std::wstring hdr = utf8ToWide(headers);
-    BOOL sent = WinHttpSendRequest(req, hdr.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : hdr.c_str(), (DWORD)-1L,
-                                   body.empty() ? WINHTTP_NO_REQUEST_DATA : (LPVOID)body.data(), (DWORD)body.size(),
-                                   (DWORD)body.size(), 0);
-    if (sent && WinHttpReceiveResponse(req, nullptr)) {
-      DWORD st = 0, sz = sizeof(st);
-      WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &st, &sz,
-                          WINHTTP_NO_HEADER_INDEX);
-      status = (int)st;
-      std::vector<char> buf(1 << 16);
-      ok = true;
-      for (;;) {
-        DWORD rd = 0;
-        if (cancelled || !WinHttpReadData(req, buf.data(), (DWORD)buf.size(), &rd)) {
-          ok = false;
-          break;
-        }
-        if (rd == 0) break;
-        if (resp.size() + rd > (size_t)96 << 20) {
-          err = "response too large";
-          ok = false;
-          break;
-        }
-        resp.append(buf.data(), rd);
-      }
-    }
-    if (!ok && err.empty()) {
-      DWORD e = GetLastError();
-      err = cancelled ? "cancelled" : e == ERROR_WINHTTP_TIMEOUT ? "the AI took too long to answer (timeout)"
-                                                                 : "network error " + std::to_string(e);
-    }
-  } else {
-    err = cancelled ? "cancelled" : "network unavailable";
-  }
-  if (req) {  // close it unless cancel() already did
-    std::lock_guard<std::mutex> lk(g_reqM);
-    for (size_t i = 0; i < g_live.size(); i++)
-      if (g_live[i].h == req) {
-        WinHttpCloseHandle(req);
-        g_live.erase(g_live.begin() + i);
-        break;
-      }
-  }
-  if (con) WinHttpCloseHandle(con);
-  WinHttpCloseHandle(ses);
-  return ok;
+  HttpRequest rq;
+  rq.method = body ? L"POST" : L"GET";
+  rq.url = kApi + path;
+  rq.agent = std::string("CircleRoom/") + CR_VERSION_STR;
+  rq.headers = headers;
+  rq.body = body;
+  rq.receiveMs = receiveMs;
+  rq.maxBytes = maxBytes;
+  long long length = -1;
+  std::string e;
+  bool ok = httpRun(rq, g_cancel[job], [&](const char* d, size_t n) {
+    resp.append(d, n);
+    return true;
+  }, status, length, e);
+  if (!rq.headers.empty()) SecureZeroMemory(&rq.headers[0], rq.headers.size());
+  if (ok) return true;
+  err = e == "timeout"     ? "the AI took too long to answer (timeout)"
+        : e == "too large" ? "response too large"
+        : e.compare(0, 8, "network ") == 0 ? "network error " + e.substr(8)
+                                           : e;
+  return false;
 }
+
+// With room for everything up front: growing the string would leave copies of the key behind.
+std::string authHeader(const std::string& key, const char* rest) {
+  std::string h;
+  h.reserve(key.size() + strlen(rest) + 32);
+  h += "Authorization: Bearer ";
+  h += key;
+  h += "\r\n";
+  h += rest;
+  return h;
+}
+
+// "google/gemini-3-pro-image:free". The id becomes part of an address and of file contents.
+bool plausibleId(const std::string& id) {
+  return !id.empty() && id.size() <= 200 && isalnum((unsigned char)id[0]) && id.find("..") == std::string::npos &&
+         id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._:/~@+") == std::string::npos;
+}
+
+const size_t kMaxModels = 2000;
 
 std::string apiError(const std::string& body, int status) {
   Json j;
@@ -121,10 +91,13 @@ std::string apiError(const std::string& body, int status) {
     if (e && e->isObj()) m = e->str("message");
     else if (e && e->isStr()) m = e->s;
   }
+  if (m.empty() && status != 401 && status != 402 && status != 429) m = body;
+  for (char& c : m)
+    if ((unsigned char)c < 32) c = ' ';
+  utf8Cut(m, 300);
   if (status == 401) return "API key not accepted (401)" + (m.empty() ? "" : ": " + m);
   if (status == 402) return "not enough OpenRouter credit for this model (402)" + (m.empty() ? "" : ": " + m);
   if (status == 429) return "too many requests, try again shortly (429)" + (m.empty() ? "" : ": " + m);
-  if (m.empty()) m = body.substr(0, 200);
   return "OpenRouter " + std::to_string(status) + ": " + m;
 }
 
@@ -216,7 +189,7 @@ bool parseModels(const std::string& imagesJson, const std::string& pricesJson, s
     Model x;
     x.id = m.str("id");
     x.name = m.str("name", x.id);
-    if (x.id.empty() || x.id.size() > 200) continue;
+    if (!plausibleId(x.id) || caps.size() >= kMaxModels) continue;
     const Json* arch = m.get("architecture");
     const Json* inm = arch ? arch->get("input_modalities") : nullptr;
     bool imgIn = false;
@@ -238,7 +211,7 @@ bool parseModels(const std::string& imagesJson, const std::string& pricesJson, s
   if (json::parse(pricesJson, pr) && pr.get("data") && pr.get("data")->isArr()) {
     for (const Json& m : pr.get("data")->a) {
       std::string id = m.str("id");
-      if (id.empty() || id.compare(0, 11, "openrouter/") == 0) continue;
+      if (id.empty() || id.compare(0, 11, "openrouter/") == 0 || out.size() >= kMaxModels) continue;
       bool freeTag = id.size() > 5 && id.compare(id.size() - 5, 5, ":free") == 0;
       const Model* c = capOf(freeTag ? id.substr(0, id.size() - 5) : id);
       if (!c) continue;  // not served by the image API
@@ -374,12 +347,12 @@ bool fetchModels(std::vector<Model>& out, std::string& err) {
   std::string a, b, e2;
   int st = 0;
   const char* hdr = "Accept: application/json\r\n";
-  if (!https(L"GET", L"openrouter.ai", L"/api/v1/images/models", hdr, "", a, st, 30000, err, kModelList)) return false;
+  if (!https("/api/v1/images/models", hdr, nullptr, a, st, 30000, 16 << 20, err, kModelList)) return false;
   if (st != 200) {
     err = apiError(a, st);
     return false;
   }
-  if (!https(L"GET", L"openrouter.ai", L"/api/v1/models?output_modalities=image", hdr, "", b, st, 30000, e2, kModelList) || st != 200)
+  if (!https("/api/v1/models?output_modalities=image", hdr, nullptr, b, st, 30000, 32 << 20, e2, kModelList) || st != 200)
     b.clear();  // prices are a bonus: the list still works without them
   if (!parseModels(a, b, out)) {
     err = "unexpected model list from OpenRouter";
@@ -388,20 +361,23 @@ bool fetchModels(std::vector<Model>& out, std::string& err) {
   // Exact prices per picture from each model's endpoints (a few dozen small requests, 8 at a time).
   std::atomic<size_t> next{0};
   auto worker = [&]() {
-    for (size_t i; (i = next++) < out.size();) {
+    for (size_t i; (i = next++) < out.size();) try {
       Model& m = out[i];
-      if (m.free || g_cancel[kModelList]) continue;
+      if (m.free || g_cancel[kModelList].cancelled()) continue;
       std::string id = m.id, body, e;
       if (id.size() > 5 && id.compare(id.size() - 5, 5, ":free") == 0) id.resize(id.size() - 5);
       int s = 0;
-      if (https(L"GET", L"openrouter.ai", utf8ToWide("/api/v1/images/models/" + id + "/endpoints"), hdr, "", body, s, 20000, e,
-                kModelList) &&
-          s == 200)
+      if (https("/api/v1/images/models/" + id + "/endpoints", hdr, nullptr, body, s, 20000, 2 << 20, e, kModelList) && s == 200)
         parseEndpointPrice(body, m);
+    } catch (const std::exception&) {  // out of memory: this price stays unknown
     }
   };
   std::vector<std::thread> th;
-  for (int k = 0; k < 8; k++) th.emplace_back(worker);
+  th.reserve(8);
+  try {
+    for (int k = 0; k < 8; k++) th.emplace_back(worker);
+  } catch (const std::exception&) {  // no more threads: the ones that started do the work
+  }
   for (std::thread& t : th) t.join();
   sortModels(out);
   return true;
@@ -442,7 +418,10 @@ bool loadModelCache(std::vector<Model>& out, long long* ageSec) {
   out.clear();
   std::string dir = appDir(), text;
   Json root;
-  if (dir.empty() || !readTextFile(dir + "\\openrouter_models.json", text) || !json::parse(text, root)) return false;
+  unsigned long long size = 0;
+  long long mtime = 0;
+  if (dir.empty() || !fileInfo(dir + "\\openrouter_models.json", size, mtime) || size > (8u << 20)) return false;
+  if (!readTextFile(dir + "\\openrouter_models.json", text) || !json::parse(text, root)) return false;
   const Json* ms = root.get("models");
   if (!ms || !ms->isArr() || root.num("v", 1) < 3) return false;  // older cache: no prices
   auto list = [](const Json* a) {
@@ -466,9 +445,9 @@ bool loadModelCache(std::vector<Model>& out, long long* ageSec) {
     m.aspects = list(o.get("aspects"));
     m.resolutions = list(o.get("resolutions"));
     m.formats = list(o.get("formats"));
-    if (!m.id.empty()) out.push_back(m);
+    if (plausibleId(m.id) && out.size() < kMaxModels) out.push_back(m);
   }
-  if (ageSec) *ageSec = (long long)time(nullptr) - (long long)root.num("time", 0);
+  if (ageSec) *ageSec = (long long)time(nullptr) - (long long)std::clamp(root.num("time", 0), 0.0, 1e12);
   return !out.empty();
 }
 
@@ -476,7 +455,7 @@ std::string loadChosenModel() {
   std::string dir = appDir(), t;
   if (dir.empty() || !readTextFile(dir + "\\openrouter_model.txt", t)) return "";
   while (!t.empty() && (t.back() == '\n' || t.back() == '\r' || t.back() == ' ')) t.pop_back();
-  return t.size() < 200 ? t : "";
+  return plausibleId(t) ? t : "";
 }
 
 void saveChosenModel(const std::string& id) {
@@ -597,11 +576,10 @@ bool generate(const std::string& key, const Request& rq, Result& out, std::strin
     return false;
   }
   std::string body = buildRequestJson(rq), resp;
-  std::string hdr = "Authorization: Bearer " + key +
-                    "\r\nContent-Type: application/json\r\nAccept: application/json\r\n"
-                    "HTTP-Referer: https://godpoom.github.io/circle-room/\r\nX-Title: Circle Room\r\n";
+  std::string hdr = authHeader(key, "Content-Type: application/json\r\nAccept: application/json\r\n"
+                                    "HTTP-Referer: https://godpoom.github.io/circle-room/\r\nX-Title: Circle Room\r\n");
   int st = 0;
-  bool ok = https(L"POST", L"openrouter.ai", L"/api/v1/images", hdr, body, resp, st, 300000, err, kGenerate);
+  bool ok = https("/api/v1/images", hdr, &body, resp, st, 300000, 96 << 20, err, kGenerate);
   SecureZeroMemory(&hdr[0], hdr.size());
   if (!ok) return false;
   if (st != 200) {
@@ -611,21 +589,9 @@ bool generate(const std::string& key, const Request& rq, Result& out, std::strin
   return parseResult(resp, out, err);
 }
 
-void resetCancel(Job job) { g_cancel[job] = false; }
-
-void cancel(Job job) {
-  g_cancel[job] = true;
-  std::lock_guard<std::mutex> lk(g_reqM);
-  for (size_t i = 0; i < g_live.size();)
-    if (g_live[i].job == job) {
-      WinHttpCloseHandle(g_live[i].h);  // wakes a send / read that is waiting on the network
-      g_live.erase(g_live.begin() + i);
-    } else {
-      i++;
-    }
-}
-
-bool cancelled(Job job) { return g_cancel[job]; }
+void resetCancel(Job job) { g_cancel[job].reset(); }
+void cancel(Job job) { g_cancel[job].cancel(); }
+bool cancelled(Job job) { return g_cancel[job].cancelled(); }
 
 void cancelAll() {
   cancel(kGenerate);
@@ -642,7 +608,7 @@ bool parseKeyInfo(const std::string& body, KeyInfo& out) {
   out.limit = d->num("limit", -1);
   out.remaining = d->num("limit_remaining", -1);
   out.freeTier = d->flag("is_free_tier", false);
-  if (const Json* f = d->get("free_model_daily_requests")) out.freeLeft = (int)f->num("remaining", -1);
+  if (const Json* f = d->get("free_model_daily_requests")) out.freeLeft = (int)std::clamp(f->num("remaining", -1), -1.0, 1e9);
   return true;
 }
 
@@ -651,9 +617,9 @@ bool keyInfo(const std::string& key, KeyInfo& out, std::string& err) {
     err = "API key not accepted (401)";
     return false;
   }
-  std::string hdr = "Authorization: Bearer " + key + "\r\nAccept: application/json\r\n", body;
+  std::string hdr = authHeader(key, "Accept: application/json\r\n"), body;
   int st = 0;
-  bool ok = https(L"GET", L"openrouter.ai", L"/api/v1/key", hdr, "", body, st, 20000, err, kModelList);
+  bool ok = https("/api/v1/key", hdr, nullptr, body, st, 20000, 256 << 10, err, kModelList);
   SecureZeroMemory(&hdr[0], hdr.size());
   if (!ok) return false;
   if (st != 200) {

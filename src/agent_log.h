@@ -11,6 +11,7 @@
 #include <vector>
 
 std::string agentLogDir();
+void setAgentLogDir(const std::string& dir);  // the self-test keeps out of the real one
 
 // What a tool call changed in a photo's edit: one entry per slider or per group
 // (key "crop", "hsl", "grade", "region:sky", "layer", "heals", "recover", or a slider key).

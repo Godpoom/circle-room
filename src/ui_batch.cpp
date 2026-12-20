@@ -63,7 +63,7 @@ void AutoBatch::finish(BatchHost& h) {
   models_.release();
   ai::ortUnload();
   active_ = false;
-  char b[256];
+  char b[512];
   snprintf(b, sizeof(b), tr(T_BatchDone), edited_, skipped_, failed_);
   std::string msg = b;
   if (exportJpg_ && exported_) msg += " \xc2\xb7 " + std::string(tr(T_BatchExported)) + " " + std::to_string(exported_) + ": " + outDir_;
@@ -76,15 +76,6 @@ void AutoBatch::next() {
   stage_ = 0;
   img_.release();
   std::vector<uint8_t>().swap(rgb_);
-}
-
-// Keeps the brush-stroke / magic-eraser lines of a sidecar: serializeParams writes only values.
-static std::string extraLines(const std::string& sc) {
-  std::stringstream ss(sc);
-  std::string line, out;
-  while (std::getline(ss, line))
-    if (line.compare(0, 6, "stroke") == 0 || line.compare(0, 5, "heal=") == 0) out += line + "\n";
-  return out;
 }
 
 void AutoBatch::pump(BatchHost& h) {
@@ -109,7 +100,7 @@ void AutoBatch::pump(BatchHost& h) {
         deserializeParams(sidecar_, base_, true);
         edited = !isDefault(base_);
       }
-      extra_ = extraLines(sidecar_);
+      extra_ = sidecarStrokeLines(sidecar_);
       params_ = base_;
       if (edited && skipEdited_) {
         skipped_++;
@@ -128,7 +119,7 @@ void AutoBatch::pump(BatchHost& h) {
           modelsTried_ = true;
           modelsOk_ = models_.load(err_);
         }
-        if (!modelsOk_) return;
+        if (!modelsOk_ || cancel_) return;
         ai::SmallImage small, big;
         if (!ai::decodeScaled(path, 512, small, nullptr, err_)) return;
         hasEmb_ = aiCachedEmbedding(path, emb_);
@@ -137,6 +128,7 @@ void AutoBatch::pump(BatchHost& h) {
           ai::Clip::prep(small, t.data());
           hasEmb_ = models_.clip.embed(t.data(), 1, emb_, err_);
         }
+        if (cancel_) return;
         std::string e2;
         seg_ = ai::SegResult();
         if (models_.seg.ok() && ai::decodeScaled(path, 1536, big, nullptr, e2) && models_.seg.run(big, seg_, e2)) {
@@ -145,6 +137,7 @@ void AutoBatch::pump(BatchHost& h) {
           gh_ = big.h;
           segOk_ = true;
         }
+        if (cancel_) return;
         // Blown-out areas: rebuild them now, so the UI thread only reads the cached result.
         if (ai::blownShare(small) > 0.005f) {
           ai::Recovery rec;
@@ -155,6 +148,10 @@ void AutoBatch::pump(BatchHost& h) {
       return;
     }
     case 1: {  // AI ready: the GPU solve (UI thread, a fraction of a second)
+      if (cancel_) {  // this photo stays as it was
+        stage_ = 0;
+        return;
+      }
       Renderer* r = h.renderer();
       ai::AutoResult res;
       std::string err;
@@ -174,7 +171,11 @@ void AutoBatch::pump(BatchHost& h) {
       std::memcpy(params_.img, base_.img, sizeof(params_.img));  // photo layers and erasures stay
       params_.heals = base_.heals;
       sidecar_ = serializeParams(params_, true) + extra_;
-      writeSidecar(path, sidecar_);
+      if (!writeSidecar(path, sidecar_)) {
+        failed_++;
+        next();
+        return;
+      }
       edited_++;
       if (h.edited) h.edited(path);
       if (!exportJpg_) {
@@ -186,6 +187,10 @@ void AutoBatch::pump(BatchHost& h) {
       return;
     }
     case 2: {  // full-size render (UI thread), then encode on the worker
+      if (cancel_) {
+        next();
+        return;
+      }
       Renderer* r = h.renderer();
       if (!ok_ || !r || !renderEdited(*r, path, params_, sidecar_, img_, rgb_, w_, h_, err_)) {
         failed_++;
@@ -218,7 +223,7 @@ void AutoBatch::draw(BatchHost& h) {
   ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
   ImGui::SetNextWindowSize(ImVec2(560 * s, 0));
   if (ImGui::BeginPopupModal(trId(T_BatchTitle, "autobatch"), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-    char b[160];
+    char b[300];
     snprintf(b, sizeof(b), tr(T_BatchCount), (int)pending_.size());
     ImGui::PushFont(g_fontBold);
     ImGui::TextUnformatted(b);
@@ -261,7 +266,7 @@ void AutoBatch::draw(BatchHost& h) {
                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
                    ImGuiWindowFlags_NoNav | ImGuiWindowFlags_AlwaysAutoResize);
   int n = (int)items_.size(), at = (int)std::min(pos_ + 1, items_.size());
-  char b[160];
+  char b[300];
   snprintf(b, sizeof(b), tr(T_BatchProgress), at, n);
   ImGui::PushFont(g_fontBold);
   ImGui::TextUnformatted(b);

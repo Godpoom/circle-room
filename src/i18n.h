@@ -330,7 +330,10 @@
   X(T_LayerEdit, "Move layer", "ย้ายเลเยอร์") \
   X(T_LayerBrush, "Paint layer", "ระบายเลเยอร์") \
   X(T_RemoveLayer, "Remove layer", "ลบเลเยอร์") \
-  X(T_MaxImgLayers, "Up to 4 photo layers", "เพิ่มได้สูงสุด 4 เลเยอร์") \
+  X(T_MaxImgLayers, "Up to 16 layers", "เพิ่มได้สูงสุด 16 เลเยอร์") \
+  X(T_SidecarFail, "Your edits cannot be saved here (read-only folder or full disk?)", "บันทึกค่าที่แต่งไว้ข้างรูปไม่ได้ (โฟลเดอร์ห้ามเขียนหรือดิสก์เต็ม?)") \
+  X(T_StrokeTooBig, "That stroke is too large. Use a smaller brush or shorter strokes.", "เส้นนี้ใหญ่เกินไป ลองใช้แปรงเล็กลงหรือระบายสั้นลง") \
+  X(T_GenOtherPhoto, "The AI result was added to", "เพิ่มผลจาก AI ลงในภาพ") \
   X(T_NoLayers, "No layers yet. Add a photo to cut out and place on this one.", "ยังไม่มีเลเยอร์ เพิ่มภาพที่ต้องการตัดมาวางซ้อนบนภาพนี้") \
   X(T_PathTooLong, "File path is too long", "ชื่อไฟล์/โฟลเดอร์ยาวเกินไป") \
   X(T_ModeCompose, "Compose", "ตัดต่อ") \

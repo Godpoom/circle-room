@@ -2,6 +2,8 @@
 
 #include <cmath>
 
+static bool usable(const Curve& c) { return c.n >= 2 && c.n <= kMaxCurvePts; }
+
 static void tangents(const Curve& c, float* m) {
   int n = c.n;
   float d[kMaxCurvePts] = {};
@@ -17,9 +19,9 @@ static void tangents(const Curve& c, float* m) {
       m[i] = m[i + 1] = 0.f;
       continue;
     }
-    float a = m[i] / d[i], b = m[i + 1] / d[i], s = a * a + b * b;
-    if (s > 9.f) {
-      float t = 3.f / std::sqrt(s);
+    float a = m[i] / d[i], b = m[i + 1] / d[i], s = std::hypot(a, b);  // a * a could overflow to inf
+    if (s > 3.f) {
+      float t = 3.f / s;
       m[i] = t * a * d[i];
       m[i + 1] = t * b * d[i];
     }
@@ -32,19 +34,25 @@ static float evalWith(const Curve& c, const float* m, float x) {
   int i = 0;
   while (i < c.n - 2 && x > c.p[i + 1].x) i++;
   float h = c.p[i + 1].x - c.p[i].x;
+  if (!(h > 1e-6f)) return std::fmin(std::fmax(c.p[i + 1].y, 0.f), 1.f);  // two points on one x
   float t = (x - c.p[i].x) / h, t2 = t * t, t3 = t2 * t;
   float y = (2 * t3 - 3 * t2 + 1) * c.p[i].y + (t3 - 2 * t2 + t) * h * m[i] + (-2 * t3 + 3 * t2) * c.p[i + 1].y +
             (t3 - t2) * h * m[i + 1];
-  return y < 0.f ? 0.f : (y > 1.f ? 1.f : y);
+  return y > 0.f ? (y < 1.f ? y : 1.f) : 0.f;  // NaN becomes 0
 }
 
 float evalCurve(const Curve& c, float x) {
+  if (!usable(c)) return x;
   float m[kMaxCurvePts];
   tangents(c, m);
   return evalWith(c, m, x);
 }
 
 void buildCurveLUT(const Curve& c, float out[256]) {
+  if (!usable(c)) {
+    for (int i = 0; i < 256; i++) out[i] = i / 255.f;
+    return;
+  }
   float m[kMaxCurvePts];
   tangents(c, m);
   for (int i = 0; i < 256; i++) out[i] = evalWith(c, m, i / 255.f);

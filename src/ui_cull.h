@@ -25,6 +25,7 @@ struct CullHost {
   std::function<void(const std::string&)> toast;
   std::function<Renderer*()> aiRenderer;  // small, lazily created renderer for style matching
   std::function<void(std::vector<std::string>)> autoEdit;  // opens "auto edit many photos" for these
+  std::function<void(const std::string&)> edited;  // this photo's sidecar was rewritten (it may be open in the editor)
 };
 
 // Saved styles (reference sets), shared by the cull screen and the editor's AI Style panel.
@@ -39,6 +40,7 @@ class StyleLibrary {
   float progress() const { return an_.progress(); }
   // Call every frame; returns true once when a style was created.
   bool pump(std::string& err);
+  void shutdown() { an_.cancel(), an_.wait(); }
 
  private:
   std::vector<ai::StyleSet> sets_;
@@ -66,6 +68,7 @@ bool aiAutoEditFile(Renderer& r, AutoModels& m, const std::string& path, const f
                     ai::AutoResult& out, std::string& err, bool recover = false);
 const char* sceneName(int scene);
 // "<dir>\<stem><ext>", or "<stem> (2)<ext>" ... when taken: saving never overwrites anything.
+// Empty when no name is free.
 std::string freePath(const std::string& dir, const std::string& stem, const std::string& ext);
 // Full-size render of an edited photo exactly as the editor exports it (regions, highlight
 // rebuild, magic-eraser patches, photo layers). img is uploaded and released; rgb gets w*h*3.
@@ -76,7 +79,12 @@ class CullView {
  public:
   void draw(CullHost& h, StyleLibrary& lib);
   void pump(CullHost& h, StyleLibrary& lib);
+  ~CullView() {
+    if (searchTh_.joinable()) searchTh_.join();
+    if (save_.th.joinable()) save_.th.join();
+  }
   bool busy() const;
+  bool saving() const { return save_.active || batchActive_; }
   void onDrop(const std::vector<std::string>& paths);
   void shutdown();
 
@@ -137,6 +145,7 @@ class CullView {
   bool batchActive_ = false;
   std::vector<int> batchItems_;
   size_t batchPos_ = 0;
+  int batchDone_ = 0;
   int batchSource_ = -1;  // -1 = current references, else library index
   float batchStrength_ = 80.f;
   ai::StyleSet batchSet_;

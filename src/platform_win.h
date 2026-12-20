@@ -25,7 +25,20 @@ bool copyFileU(const std::string& from, const std::string& to);  // never overwr
 // Takes the current directory out of the DLL search order (call first thing in main).
 void hardenDllSearch();
 
+// True for anything that is not a plain path on a drive letter: \\server\share, \\?\ and \\.\ device
+// paths, or a local path that goes through a symbolic link to a server. Nothing on the network is
+// touched to find out: merely opening \\host\share hands that host the user's Windows credentials.
+// Drives the user mapped themself (Z:) count as local.
+bool networkOrDevicePath(const std::string& path);
+// "NUL", "con.txt", "COM1"...: Windows opens the device whatever the folder or extension.
+bool reservedFileName(const std::string& name);
+// A name typed by the user (or sent by another program) as a safe file name without extension.
+std::string safeFileStem(const std::string& name, const char* fallback);
+// Cuts at a character boundary, so Thai and other UTF-8 text never ends mid-letter.
+void utf8Cut(std::string& s, size_t maxBytes);
+
 std::string exeDir();
+std::string windowsDir();  // "C:\\Windows", asked from Windows itself
 std::string dirOf(const std::string& path);
 std::string fileName(const std::string& path);
 std::string fileStem(const std::string& path);

@@ -6,12 +6,15 @@
 // Windows allows; they are deleted on the next start). Any failure rolls the swap back.
 // Settings, presets and photos are never touched (they are not in the release zip).
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "http_client.h"
 
 struct ReleaseInfo {
   std::string version;   // "1.3.0"
@@ -28,14 +31,14 @@ class Updater {
 
   void check(bool manual);  // worker thread
   void install();           // Available -> Downloading -> Installing -> Ready (or Failed)
-  void cancel() { cancel_ = true; }
+  void cancel() { cancel_.cancel(); }
   void poll();              // UI thread: joins a finished worker
   void shutdown();
 
   State state() const { return state_; }
   bool working() const { State s = state_; return s == Checking || s == Downloading || s == Installing; }
   bool wasManual() const { return manual_; }
-  float progress() const { long long t = total_; return t > 0 ? (float)((double)got_ / t) : 0.f; }
+  float progress() const { long long t = total_; return t > 0 ? (float)std::min(1.0, (double)got_ / t) : 0.f; }
   long long bytesGot() const { return got_; }
   long long bytesTotal() const { return total_; }
   ReleaseInfo latest() const;
@@ -47,10 +50,12 @@ class Updater {
 
  private:
   void run(bool doInstall);
+  bool installFiles(const ReleaseInfo& r, const std::string& stage, std::string& err);
   void fail(const std::string& e);
   std::thread th_;
   std::atomic<State> state_{Idle};
-  std::atomic<bool> cancel_{false}, manual_{false}, done_{false};
+  HttpCancel cancel_;
+  std::atomic<bool> manual_{false}, done_{false};
   std::atomic<long long> got_{0}, total_{0};
   mutable std::mutex m_;
   ReleaseInfo rel_;
@@ -61,6 +66,9 @@ class Updater {
 int compareVersions(const std::string& a, const std::string& b);  // <0, 0, >0
 bool parseRelease(const std::string& json, bool lite, ReleaseInfo& out, std::string& err);
 bool zipEntryPath(const std::string& name, std::string& rel);      // "CircleRoom/ai/x.dll" -> "ai\\x.dll"; rejects traversal
+bool releaseFileUrl(const std::string& url, const std::string& name);  // a file of our own GitHub releases, nothing else
+// The hash of `name` in a SHA256SUMS.txt ("<64 hex>  name" per line), lower case; empty when missing.
+std::string sumFor(const std::string& sums, const std::string& name);
 std::string sha256Hex(const void* data, size_t n);
 bool sha256File(const std::string& path, std::string& hex);
 uint32_t crc32Of(const void* data, size_t n, uint32_t crc = 0);

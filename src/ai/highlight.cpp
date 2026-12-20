@@ -28,8 +28,10 @@ bool Inpainter::run(const SmallImage& crop, const std::vector<float>& mask, Smal
   out.w = out.h = S;
   out.rgb.resize((size_t)3 * n);
   for (int i = 0; i < n; i++)
-    for (int c = 0; c < 3; c++)
-      out.rgb[(size_t)i * 3 + c] = (uint8_t)std::clamp((int)std::lround(outs[0].data[(size_t)c * n + i]), 0, 255);
+    for (int c = 0; c < 3; c++) {
+      float v = outs[0].data[(size_t)c * n + i];
+      out.rgb[(size_t)i * 3 + c] = v > 0.f ? (uint8_t)std::lround(std::min(v, 255.f)) : 0;  // NaN becomes 0
+    }
   return true;
 }
 

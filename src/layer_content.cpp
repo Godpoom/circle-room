@@ -20,6 +20,7 @@
 #define NANOSVGRAST_IMPLEMENTATION
 #include "../third_party/nanosvg/nanosvg.h"
 #include "../third_party/nanosvg/nanosvgrast.h"
+#include "layers.h"  // layerPathAllowed
 #include "platform_win.h"
 #include "updater.h"  // sha256Hex
 
@@ -27,7 +28,6 @@ namespace {
 
 const size_t kMaxContentBytes = 4u << 20;
 const int kMaxTextSide = 4096;
-const size_t kMaxTextChars = 4000;
 
 bool endsWithI(const std::string& s, const char* ext) {
   size_t n = strlen(ext);
@@ -110,6 +110,11 @@ bool writeLayerContent(const std::string& photo, const std::string& data, const 
 }
 
 bool readLayerContent(const std::string& path, std::string& data, std::string& err) {
+  if (!isTextContent(path) && !isVectorContent(path)) {
+    err = "not a text or drawing layer file";
+    return false;
+  }
+  if (!layerPathAllowed(path, err)) return false;
   unsigned long long size = 0;
   long long mt = 0;
   if (!fileInfo(path, size, mt)) {
@@ -150,7 +155,7 @@ bool parseText(const std::string& data, TextSpec& t) {
     if (eq == std::string::npos) continue;
     std::string k = line.substr(0, eq), v = line.substr(eq + 1);
     if (k == "crtext") magic = true;
-    else if (k == "font") t.font = unescapeLine(v).substr(0, 120);
+    else if (k == "font") t.font = unescapeLine(v), utf8Cut(t.font, 120);
     else if (k == "color") parseColorHex(v, t.color);
     else if (k == "outlineColor") parseColorHex(v, t.outlineColor);
     else if (k == "bold") t.bold = atoi(v.c_str()) ? 1 : 0;
@@ -164,7 +169,7 @@ bool parseText(const std::string& data, TextSpec& t) {
   if (!std::isfinite(t.outline)) t.outline = 0.f;
   t.spacing = std::clamp(t.spacing, 50.f, 300.f);
   t.outline = std::clamp(t.outline, 0.f, 30.f);
-  if (t.text.size() > kMaxTextChars * 3) t.text.resize(kMaxTextChars * 3);
+  utf8Cut(t.text, kMaxTextChars * 3);
   return magic;
 }
 
@@ -252,10 +257,14 @@ static bool drawInk(const TextSpec& t, std::vector<uint8_t>& ta, int& w, int& h,
   }
   int px = 220;  // internal font size; the layer's scale sets the size on the photo
   HFONT font = nullptr;
+  HGDIOBJ oldFont = GetCurrentObject(dc, OBJ_FONT);  // a font cannot be deleted while selected
   int lineH = 0, maxW = 0, pad = 0;
   std::vector<int> lw;
   for (int attempt = 0; attempt < 6; attempt++) {
-    if (font) DeleteObject(font);
+    if (font) {
+      SelectObject(dc, oldFont);
+      DeleteObject(font);
+    }
     font = CreateFontW(-px, 0, 0, 0, t.bold ? FW_BOLD : FW_NORMAL, t.italic ? TRUE : FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                        OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
                        face.substr(0, 31).c_str());
@@ -290,7 +299,9 @@ static bool drawInk(const TextSpec& t, std::vector<uint8_t>& ta, int& w, int& h,
   void* bits = nullptr;
   HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
   if (!bmp || !bits) {
+    SelectObject(dc, oldFont);
     if (font) DeleteObject(font);
+    if (bmp) DeleteObject(bmp);
     DeleteDC(dc);
     err = "out of memory for text";
     return false;
@@ -310,6 +321,7 @@ static bool drawInk(const TextSpec& t, std::vector<uint8_t>& ta, int& w, int& h,
   const uint8_t* src = (const uint8_t*)bits;
   for (size_t i = 0; i < ta.size(); i++) ta[i] = std::max({src[i * 4], src[i * 4 + 1], src[i * 4 + 2]});
   SelectObject(dc, oldBmp);
+  SelectObject(dc, oldFont);
   DeleteObject(bmp);
   DeleteObject(font);
   DeleteDC(dc);
@@ -437,7 +449,8 @@ bool renderSvg(const std::string& svg, int maxDim, std::vector<uint8_t>& rgb, st
   std::vector<char> buf(svg.begin(), svg.end());
   buf.push_back(0);
   NSVGimage* im = nsvgParse(buf.data(), "px", 96.f);
-  if (!im || im->width <= 0 || im->height <= 0 || !std::isfinite(im->width) || !std::isfinite(im->height)) {
+  auto sane = [](float v) { return v >= 1e-3f && v <= 1e7f; };  // false for NaN
+  if (!im || !sane(im->width) || !sane(im->height)) {
     if (im) nsvgDelete(im);
     err = "not a usable SVG (it needs a width and height or a viewBox)";
     return false;
@@ -446,18 +459,28 @@ bool renderSvg(const std::string& svg, int maxDim, std::vector<uint8_t>& rgb, st
   float scale = maxDim / std::max(im->width, im->height);
   w = std::max(1, (int)std::ceil(im->width * scale));
   h = std::max(1, (int)std::ceil(im->height * scale));
-  std::vector<uint8_t> rgba((size_t)w * h * 4, 0);
-  NSVGrasterizer* rast = nsvgCreateRasterizer();
+  std::vector<uint8_t> rgba;
+  NSVGrasterizer* rast = nullptr;
+  try {
+    rgba.assign((size_t)w * h * 4, 0);
+    rgb.resize((size_t)w * h * 3);
+    alpha.resize((size_t)w * h);
+    rast = nsvgCreateRasterizer();
+  } catch (const std::bad_alloc&) {
+  }
   if (!rast) {
     nsvgDelete(im);
     err = "out of memory for SVG";
     return false;
   }
   nsvgRasterize(rast, im, 0, 0, scale, rgba.data(), w, h, w * 4);
+  bool tooMuch = rast->failed != 0;
   nsvgDeleteRasterizer(rast);
   nsvgDelete(im);
-  rgb.resize((size_t)w * h * 3);
-  alpha.resize((size_t)w * h);
+  if (tooMuch) {
+    err = "this SVG is too complex to draw";
+    return false;
+  }
   for (size_t i = 0; i < alpha.size(); i++) {
     std::memcpy(&rgb[i * 3], &rgba[i * 4], 3);
     alpha[i] = rgba[i * 4 + 3];
@@ -558,13 +581,16 @@ bool loadPrivateFont(const std::string& file) {
   return true;
 }
 
-const std::vector<FontEntry>& fontList() {
+std::vector<FontEntry> fontList() {
   initFonts();
+  std::lock_guard<std::mutex> lk(g_fontM);
   return g_fonts;
 }
 
 bool fontAvailable(const std::string& family) {
-  for (const FontEntry& e : fontList())
+  initFonts();
+  std::lock_guard<std::mutex> lk(g_fontM);
+  for (const FontEntry& e : g_fonts)
     if (_stricmp(e.family.c_str(), family.c_str()) == 0) return true;
   return false;
 }

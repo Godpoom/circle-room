@@ -95,7 +95,7 @@ const float HC[9] = float[9](0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 270.0, 300.0,
 void main() {
   vec2 uv = (uM * vec3(vO, 1.0)).xy;
   vec2 gx = dFdx(uv), gy = dFdy(uv);
-  if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) {
+  if (!(uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0)) {  // written so NaN is outside too
     fragColor = vec4(0.0);
     return;
   }
@@ -209,7 +209,10 @@ void main() {
     e = vec3(Y) + (e - vec3(Y)) * f;
   }
 
-  fragColor = vec4(dec(e), 1.0);
+  // The target is half float (max 65504): an infinity here would spread as black 5x5 blocks in pass B.
+  vec3 res = min(dec(e), vec3(65000.0));
+  if (any(isnan(res))) res = vec3(0.0);
+  fragColor = vec4(res, 1.0);
 }
 )GLSL";
 
@@ -278,7 +281,7 @@ void main() {
     float Y0 = dot(e0, LUMA);
     float sr = 0.015 + nrL * 0.12;
     float srInv = 1.0 / (2.0 * sr * sr);
-    float ssInv = 1.0 / (2.0 * uSharpSigma * uSharpSigma);
+    float ssInv = 1.0 / max(2.0 * uSharpSigma * uSharpSigma, 1.0e-4);
     vec3 sumC = vec3(0.0);
     float sumB = 0.0, wB = 0.0, wC = 0.0, sumG = 0.0, wG = 0.0, gxs = 0.0, gys = 0.0;
     for (int j = -2; j <= 2; j++) {
@@ -297,10 +300,10 @@ void main() {
         gxs += Y * float(i) * ws; gys += Y * float(j) * ws;
       }
     }
-    float Yn = mix(Y0, sumB / wB, clamp(nrL, 0.0, 1.0));
-    vec3 chroma = mix(e0 - vec3(Y0), sumC / wC, clamp(nrC, 0.0, 1.0));
+    float Yn = mix(Y0, sumB / max(wB, 1.0e-6), clamp(nrL, 0.0, 1.0));
+    vec3 chroma = mix(e0 - vec3(Y0), sumC / max(wC, 1.0e-6), clamp(nrC, 0.0, 1.0));
     if (sharp > 0.001) {
-      float detail = Y0 - sumG / wG;
+      float detail = Y0 - sumG / max(wG, 1.0e-6);
       float mask = 1.0;
       if (uSharpMask > 0.0) {
         float g = length(vec2(gxs, gys)) * 0.25;
@@ -318,14 +321,15 @@ void main() {
       else q.y *= mix(1.0, 1.0 / uAspect, uVigRound);
     }
     float n = mix(2.0, 6.0, max(-uVigRound, 0.0));
-    float d = pow(pow(abs(q.x), n) + pow(abs(q.y), n), 1.0 / n) / pow(2.0, 1.0 / n);
+    q = max(abs(q), vec2(1.0e-6));
+    float d = pow(pow(q.x, n) + pow(q.y, n), 1.0 / n) / pow(2.0, 1.0 / n);
     float start = uVigMid * 0.9;
     float f = smoothstep(start, start + 0.05 + uVigFeather * 0.95, d);
     e *= exp2(uVigAmt * 1.5 * f / 2.2);
   }
 
   if (uGrainAmt > 0.0) {
-    vec2 ip = vO * uOutPx / (0.6 + uGrainSize * 3.0);
+    vec2 ip = vO * uOutPx / max(0.6 + uGrainSize * 3.0, 0.1);
     float g = mix(vnoise(ip), vnoise(ip * 2.37 + 17.0), uGrainRough * 0.6) - 0.5;
     float Y = clamp(dot(e, LUMA), 0.0, 1.0);
     e += g * uGrainAmt * 0.2 * (1.0 - abs(2.0 * Y - 1.0) * 0.5);
@@ -339,7 +343,7 @@ void main() {
   }
   if (uMaskShow >= 0) {
     vec2 mo = (uMO * vec3(vO, 1.0)).xy;
-    float m = uMaskShow == 4 ? texture(uRec, mo).a : texture(uMask, mo)[uMaskShow];
+    float m = uMaskShow == 4 ? texture(uRec, mo).a : texture(uMask, mo)[min(uMaskShow, 3)];
     o = mix(o, vec3(1.0, 0.15, 0.15), 0.55 * m);
   }
   o += (hash(gl_FragCoord.xy + 7.0) - 0.5) / 255.0;  // dither against banding
@@ -422,7 +426,7 @@ uniform mat3 uSO;   // source uv -> oriented uv
 uniform vec4 uR;    // patch rect, oriented uv: x0, y0, x1, y1
 void main() {
   vec2 t = ((uSO * vec3(vO, 1.0)).xy - uR.xy) / (uR.zw - uR.xy);
-  if (t.x < 0.0 || t.y < 0.0 || t.x > 1.0 || t.y > 1.0) discard;
+  if (!(t.x >= 0.0 && t.y >= 0.0 && t.x <= 1.0 && t.y <= 1.0)) discard;
   fragColor = texture(uP, t);
 }
 )GLSL";

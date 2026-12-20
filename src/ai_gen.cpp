@@ -238,6 +238,8 @@ bool runGen(const GenInput& in, GenOutput& out) {
       localtime_s(&lt, &t);
       strftime(name, sizeof(name), "AI_%Y%m%d_%H%M%S.png", &lt);
       out.newImage = dir + "\\" + name;
+      for (int k = 2; fileExists(out.newImage) && k < 1000; k++)  // two in the same second
+        out.newImage = dir + "\\" + std::string(name, strlen(name) - 4) + "_" + std::to_string(k) + ".png";
       return writeImage(out.newImage, res.rgb.data(), res.w, res.h, true, 95, out.err);
     }
 
@@ -420,6 +422,9 @@ bool runGen(const GenInput& in, GenOutput& out) {
     return true;
   } catch (const std::bad_alloc&) {
     out.err = "out of memory";
+    return false;
+  } catch (const std::exception& e) {
+    out.err = e.what();
     return false;
   }
 }
