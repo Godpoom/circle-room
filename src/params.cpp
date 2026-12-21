@@ -50,6 +50,33 @@ void copyLayers(EditParams& dst, const EditParams& src) {
   dst.heals = src.heals;
 }
 
+void copySettings(EditParams& d, const EditParams& s, unsigned groups) {
+  if (groups & COPY_LIGHT) {
+    d.exposure = s.exposure, d.contrast = s.contrast, d.highlights = s.highlights, d.shadows = s.shadows;
+    d.whites = s.whites, d.blacks = s.blacks;
+    std::memcpy(d.curve, s.curve, sizeof(d.curve));
+  }
+  if (groups & COPY_COLOR) {
+    d.temp = s.temp, d.tint = s.tint, d.vibrance = s.vibrance, d.saturation = s.saturation;
+    std::memcpy(d.hslHue, s.hslHue, sizeof(d.hslHue));
+    std::memcpy(d.hslSat, s.hslSat, sizeof(d.hslSat));
+    std::memcpy(d.hslLum, s.hslLum, sizeof(d.hslLum));
+    std::memcpy(d.grade, s.grade, sizeof(d.grade));
+    d.gradeBlending = s.gradeBlending, d.gradeBalance = s.gradeBalance;
+  }
+  if (groups & COPY_DETAIL) {
+    d.texture = s.texture, d.clarity = s.clarity, d.dehaze = s.dehaze;
+    d.sharpAmount = s.sharpAmount, d.sharpRadius = s.sharpRadius, d.sharpMasking = s.sharpMasking;
+    d.nrLum = s.nrLum, d.nrColor = s.nrColor;
+  }
+  if (groups & COPY_EFFECTS) {
+    d.vigAmount = s.vigAmount, d.vigMidpoint = s.vigMidpoint, d.vigFeather = s.vigFeather, d.vigRoundness = s.vigRoundness;
+    d.grainAmount = s.grainAmount, d.grainSize = s.grainSize, d.grainRoughness = s.grainRoughness;
+  }
+  if (groups & COPY_LOCAL) std::memcpy(d.layers, s.layers, sizeof(d.layers));
+  if (groups & COPY_CROP) copyGeometry(d, s);
+}
+
 bool anyImageLayer(const EditParams& p) {
   for (const ImageLayer& l : p.img)
     if (l.enabled && !l.hidden) return true;

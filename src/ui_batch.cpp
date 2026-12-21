@@ -11,7 +11,9 @@
 #include "i18n.h"
 #include "imgui.h"
 #include "platform_win.h"
+#include "ui_export.h"
 #include "ui_panels.h"
+#include "watermark.h"
 
 void AutoBatch::open(std::vector<std::string> photos) {
   if (active_ || photos.empty()) return;
@@ -198,9 +200,10 @@ void AutoBatch::pump(BatchHost& h) {
         return;
       }
       out_ = freePath(outDir_, fileStem(path), ".jpg");
+      photo_ = path;
       stage_ = 3;
       runWorker([this]() {
-        ok_ = writeImage(out_, rgb_.data(), w_, h_, false, 92, err_);
+        ok_ = applyWatermark(rgb_, w_, h_, err_) && writeImage(out_, rgb_.data(), w_, h_, false, 92, err_, photo_);
         std::vector<uint8_t>().swap(rgb_);
       });
       return;
@@ -239,6 +242,10 @@ void AutoBatch::draw(BatchHost& h) {
     ImGui::Checkbox(trId(T_BatchExport, "bexp"), &exportJpg_);
     ImGui::Indent(30 * s);
     uiHint(tr(T_BatchExportHint));
+    if (exportJpg_) {
+      uiWatermark(h.hwnd, s);
+      uiMetaOptions(s);
+    }
     ImGui::Unindent(30 * s);
     ImGui::Dummy(ImVec2(0, 8 * s));
     if (uiPrimaryButton(trId(T_BatchStart, "bgo"), ImVec2(260 * s, 0))) {

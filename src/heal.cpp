@@ -20,7 +20,7 @@ static uint64_t fnv(uint64_t h, const void* data, size_t n) {
   return h;
 }
 
-static uint64_t strokeHash(uint64_t prev, const HealStroke& s, int W, int H, const std::string& photo) {
+static uint64_t strokeHash(uint64_t prev, const HealStroke& s, int W, int H, const std::string& photo, bool recoloured) {
   unsigned long long size = 0;
   long long mtime = 0;
   fileInfo(photo, size, mtime);  // editing the photo outside invalidates every patch
@@ -30,6 +30,7 @@ static uint64_t strokeHash(uint64_t prev, const HealStroke& s, int W, int H, con
   h = fnv(h, &H, sizeof(H));
   h = fnv(h, &size, sizeof(size));
   h = fnv(h, &mtime, sizeof(mtime));
+  if (recoloured) h = fnv(h, &recoloured, sizeof(recoloured));  // patches made before colour profiles were read do not match
   h = fnv(h, &s.radius, sizeof(s.radius));
   return fnv(h, s.pts.data(), s.pts.size() * sizeof(float));
 }
@@ -340,7 +341,7 @@ bool HealStore::sync(const EditParams& p, Renderer& R, const std::string& photo,
     uint64_t prev = 0;
     for (int k = 0; k < n; k++) {
       HealPatch& P = patches_[k];
-      if (!P.hash) P.hash = strokeHash(prev, strokes_[k], W, H, photo);
+      if (!P.hash) P.hash = strokeHash(prev, strokes_[k], W, H, photo, R.recoloured());
       prev = P.hash;
       if (P.ready && !P.uploaded) {
         float u0 = (float)P.x / W, v0 = (float)P.y / H;

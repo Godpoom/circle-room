@@ -99,7 +99,7 @@ bool layerPathAllowed(const std::string& path, std::string& why) {
   size_t dot = path.find_last_of('.');
   std::string ext = dot == std::string::npos ? "" : path.substr(dot + 1);
   for (char& c : ext) c = (char)((c >= 'A' && c <= 'Z') ? c + 32 : c);
-  static const char* kExt[] = {"jpg", "jpeg", "jpe", "png", "bmp", "tif", "tiff", "tga", "psd"};
+  static const char* kExt[] = {"jpg", "jpeg", "jpe", "png", "bmp", "tif", "tiff", "tga", "psd", "webp", "heic", "heif", "avif", "jxr"};
   bool known = false;
   for (const char* e : kExt) known |= ext == e;
   known |= isRawFile(path);  // camera RAW photos can be layers too

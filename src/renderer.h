@@ -40,6 +40,7 @@ class Renderer {
   int srcW() const { return srcW_; }
   int srcH() const { return srcH_; }
   int orientation() const { return orient_; }
+  bool recoloured() const { return recoloured_; }  // the photo was converted from another colour space
   int maxTextureSize() const { return maxTex_; }
 
   // Renders output region [o0,o1] into a w*h texture. zoom = screen px per output px.
@@ -93,6 +94,7 @@ class Renderer {
   EditParams curveCache_;
   bool curveValid_ = false;
   int srcW_ = 0, srcH_ = 0, orient_ = 1, maxTex_ = 8192;
+  bool recoloured_ = false;
   unsigned maskTex_ = 0, recTex_ = 0;
   int maskShow_ = -1;
 

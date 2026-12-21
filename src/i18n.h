@@ -97,6 +97,15 @@
   X(T_Quality, "Quality", "คุณภาพ")                                                  \
   X(T_ResizeLong, "Resize long edge", "ย่อด้านยาวเหลือ")                             \
   X(T_OutputSize, "Output size", "ขนาดที่ได้")                                       \
+  X(T_MetaTitle, "Information in the file", "ข้อมูลที่ติดไปกับไฟล์") \
+  X(T_MetaNoPlace, "Camera details, no location", "ข้อมูลกล้อง ไม่รวมตำแหน่งที่ถ่าย") \
+  X(T_MetaAll, "Everything, location too", "ทั้งหมด รวมตำแหน่งที่ถ่าย") \
+  X(T_MetaCredit, "Photographer and copyright only", "เฉพาะชื่อผู้ถ่ายและลิขสิทธิ์") \
+  X(T_MetaArtist, "Photographer", "ผู้ถ่าย") \
+  X(T_MetaCopyright, "Copyright", "ลิขสิทธิ์") \
+  X(T_MetaHint, "Leave empty to keep what the photo already says", "เว้นว่างไว้ = ใช้ที่มีอยู่แล้วในรูป") \
+  X(T_NeedHevc, "Windows needs \"HEVC Video Extensions\" from the Microsoft Store to open this HEIC file", \
+    "ต้องติดตั้ง \"HEVC Video Extensions\" จาก Microsoft Store ก่อน Windows ถึงจะเปิดไฟล์ HEIC นี้ได้") \
   X(T_Exporting, "Exporting...", "กำลังส่งออก...")                                   \
   X(T_Saved, "Saved", "บันทึกแล้ว")                                                  \
   X(T_ExportFailed, "Export failed", "ส่งออกไม่สำเร็จ")                              \
@@ -613,6 +622,68 @@
   X(T_McpZcodeHow, "In Z Code open the MCP settings and add a server named circle-room with the command and argument below (or paste the JSON if it asks for one). If you run Claude Code or Codex inside Z Code, their settings in this list work too.", "ใน Z Code เปิดหน้าตั้งค่า MCP แล้วเพิ่ม server ชื่อ circle-room ใส่คำสั่งและอาร์กิวเมนต์ตามด้านล่าง (หรือวาง JSON ถ้ามีช่องให้วาง) ถ้าใช้ Claude Code หรือ Codex ใน Z Code การตั้งค่าของตัวนั้นในรายการนี้ก็ใช้ได้เหมือนกัน") \
   X(T_McpVscodeHow, "Save as .vscode/mcp.json in your workspace (GitHub Copilot agent mode):", "บันทึกเป็นไฟล์ .vscode/mcp.json ในโฟลเดอร์งาน (สำหรับ GitHub Copilot โหมด agent):") \
   X(T_McpTools, "Tools the AI gets: open_photo, view, get_info, list_adjustments, set_adjustments, auto_edit, apply_look, crop_rotate, find_regions, adjust_region, recover_highlights, magic_erase, layer_add / update / remove, undo, export, cull_folder, search_photos, batch_auto_edit. Edits are saved beside each photo and open in Circle Room too. Use the full (Portable) download for the AI tools; if you move the Circle Room folder, copy the setting again.", "เครื่องมือที่ AI ได้: open_photo, view, get_info, list_adjustments, set_adjustments, auto_edit, apply_look, crop_rotate, find_regions, adjust_region, recover_highlights, magic_erase, layer_add / update / remove, undo, export, cull_folder, search_photos, batch_auto_edit ค่าที่แต่งบันทึกไว้ข้างรูป เปิดใน Circle Room ได้เหมือนกัน ใช้ตัวเต็ม (Portable) เพื่อให้มี AI ครบ ถ้าย้ายโฟลเดอร์โปรแกรม ให้คัดลอกการตั้งค่าใหม่") \
+  X(T_NavPrev, "Previous photo (left arrow)", "รูปก่อนหน้า (ลูกศรซ้าย)") \
+  X(T_NavNext, "Next photo (right arrow)", "รูปถัดไป (ลูกศรขวา)") \
+  X(T_CopyCard, "Same edit on other photos", "แต่งรูปอื่นให้เหมือนกัน") \
+  X(T_CopyHint, "Copy this photo's settings (Ctrl+C), go to another photo and paste them (Ctrl+V).", "คัดลอกค่าแต่งของรูปนี้ (Ctrl+C) แล้วไปวางที่รูปอื่น (Ctrl+V)") \
+  X(T_CopyEdit, "Copy settings", "คัดลอกค่าแต่ง") \
+  X(T_PasteEdit, "Paste", "วางค่าแต่ง") \
+  X(T_CopyWhat, "What to paste", "จะวางอะไรบ้าง") \
+  X(T_CopyDone, "Settings copied. Open another photo and press Ctrl+V", "คัดลอกค่าแต่งแล้ว เปิดรูปอื่นแล้วกด Ctrl+V") \
+  X(T_PasteEmpty, "Copy a photo's settings first (Ctrl+C)", "คัดลอกค่าแต่งจากรูปใดรูปหนึ่งก่อน (Ctrl+C)") \
+  X(T_PasteLabel, "Pasted settings", "วางค่าแต่ง") \
+  X(T_PasteMany, "Paste to many photos...", "วางให้หลายรูป...") \
+  X(T_PasteManyTitle, "Paste settings to many photos", "วางค่าแต่งให้หลายรูป") \
+  X(T_PasteStart, "Paste", "วางค่าแต่ง") \
+  X(T_PasteProgress, "Pasting %d / %d", "กำลังวางค่าแต่ง %d / %d") \
+  X(T_PasteDone, "Pasted to %d photos", "วางค่าแต่งแล้ว %d รูป") \
+  X(T_PasteUndo, "Undo the paste", "ยกเลิกการวาง") \
+  X(T_PasteUndone, "The photos have their earlier settings again", "คืนค่าแต่งเดิมให้ทุกรูปแล้ว") \
+  X(T_ExpManyBtn, "Export many...", "ส่งออกหลายรูป...") \
+  X(T_ExpManyHead, "Or many photos at once", "หรือส่งออกทีละหลายรูป") \
+  X(T_ExpManyPick, "Choose photos...", "เลือกรูป...") \
+  X(T_ExpManyFolder, "This folder (%d)", "ทั้งโฟลเดอร์นี้ (%d)") \
+  X(T_ExpManyTitle, "Export many photos", "ส่งออกหลายรูป") \
+  X(T_ExpManyHint, "Each photo keeps its own edits. No AI, and your originals are never changed.", "แต่ละรูปใช้ค่าที่แต่งไว้ของตัวเอง ไม่ใช้ AI และไม่แก้ไฟล์ต้นฉบับ") \
+  X(T_ExpPaste, "Paste the copied settings on them first", "วางค่าแต่งที่คัดลอกไว้ให้ทุกรูปก่อน") \
+  X(T_ExpPasteFrom, "Copied from %s", "คัดลอกมาจาก %s") \
+  X(T_ExpPasteNone, "Copy a photo's settings first: open it and press Ctrl+C.", "ต้องคัดลอกค่าแต่งก่อน: เปิดรูปแล้วกด Ctrl+C") \
+  X(T_ExpPasteHint, "Replaces the chosen parts of each photo's edit. You can undo it when it is done.", "แทนที่ค่าแต่งเดิมเฉพาะหมวดที่เลือก และกดยกเลิกได้หลังทำเสร็จ") \
+  X(T_ExpFiles, "Save as new files", "บันทึกเป็นไฟล์ใหม่") \
+  X(T_ExpOnlyEdited, "Only photos I edited (%d)", "เฉพาะรูปที่แต่งแล้ว (%d)") \
+  X(T_ExpFolder, "Save to", "บันทึกไว้ที่") \
+  X(T_ExpChange, "Change...", "เปลี่ยน...") \
+  X(T_ExpStart, "Export", "เริ่มส่งออก") \
+  X(T_ExpProgress, "Exporting %d / %d", "กำลังส่งออก %d / %d") \
+  X(T_ExpLeftMin, "About %d minutes left", "เหลืออีกราว %d นาที") \
+  X(T_ExpLeftSec, "About %d seconds left", "เหลืออีกราว %d วินาที") \
+  X(T_ExpDone, "Exported %d photos in %.0f seconds", "ส่งออกแล้ว %d รูป ใน %.0f วินาที") \
+  X(T_ExpProblems, "Skipped %d \xc2\xb7 failed %d", "ข้าม %d \xc2\xb7 ไม่สำเร็จ %d") \
+  X(T_ExpOpenFolder, "Open the folder", "เปิดโฟลเดอร์") \
+  X(T_ExpDiskFull, "The disk is full, so the export stopped", "ดิสก์เต็ม จึงหยุดส่งออก") \
+  X(T_WmTitle, "Watermark", "ลายน้ำ") \
+  X(T_WmSetUp, "Set up...", "ตั้งค่า...") \
+  X(T_WmText, "Text", "ข้อความ") \
+  X(T_WmLogo, "Logo", "โลโก้") \
+  X(T_WmTextHint, "Your name or page", "ชื่อของคุณ หรือชื่อเพจ") \
+  X(T_WmOutline, "Thin edge, so it reads on any background", "ใส่ขอบบางๆ ให้อ่านออกทุกพื้นหลัง") \
+  X(T_WmChoose, "Choose a logo file...", "เลือกไฟล์โลโก้...") \
+  X(T_WmLogoHint, "PNG with a clear background or SVG looks best", "ไฟล์ PNG พื้นใส หรือ SVG จะสวยที่สุด") \
+  X(T_WmSize, "Size", "ขนาด") \
+  X(T_WmMargin, "Distance from the edge", "ระยะห่างจากขอบ") \
+  X(T_WmPlace, "Place", "ตำแหน่ง") \
+  X(T_WmRepeat, "Repeat all over", "ซ้ำทั้งภาพ") \
+  X(T_WmNeedText, "Type some text first. Exports stop while the watermark is on but empty.", "พิมพ์ข้อความก่อน ถ้าเปิดลายน้ำไว้แต่ว่างเปล่า จะส่งออกไม่ได้") \
+  X(T_WmNeedLogo, "Choose a logo first. Exports stop while the logo cannot be found.", "เลือกโลโก้ก่อน ถ้าหาไฟล์โลโก้ไม่เจอ จะส่งออกไม่ได้") \
+  X(T_WmUse, "Use this watermark", "ใช้ลายน้ำนี้") \
+  X(T_WmOff, "No watermark", "ไม่ใส่ลายน้ำ") \
+  X(T_WmSaveHint, "Photos without edits are copied as they are, without the watermark.", "รูปที่ยังไม่ได้แต่งจะคัดลอกไปตามเดิม โดยไม่ใส่ลายน้ำ") \
+  X(T_CullKind, "What kind of photos", "งานแบบไหน") \
+  X(T_CullGeneral, "General", "ทั่วไป") \
+  X(T_CullSports, "Running, sports", "งานวิ่ง กีฬา") \
+  X(T_KeepPerRunner, "Best photos to keep each time a runner passes", "เก็บรูปดีที่สุดกี่รูป ต่อนักวิ่งหนึ่งคนที่ผ่านกล้องแต่ละครั้ง") \
+  X(T_CullSportsHint, "Tells runners apart by clothes, time and size in the frame, not by their faces. When unsure it keeps the photo. Two people dressed alike right after each other can still be taken for one.", "แยกนักวิ่งจากสีเสื้อผ้า เวลาที่ถ่าย และขนาดในภาพ ไม่ได้จำใบหน้า ถ้าไม่แน่ใจจะเก็บรูปไว้ก่อน แต่คนที่แต่งตัวเหมือนกันและวิ่งมาติดๆ กัน อาจถูกนับเป็นคนเดียว") \
+  X(T_RunnerOf, "This runner's burst:", "ชุดนี้ของนักวิ่งคนนี้:") \
   X(T_Copy, "Copy", "คัดลอก") \
   X(T_Close, "Close", "ปิด") \
   X(T_EditToCull, "Many photos? Try AI Cull", "มีภาพเยอะ? ลองคัดภาพด้วย AI") \

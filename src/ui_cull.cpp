@@ -13,7 +13,9 @@
 #include "imgui.h"
 #include "platform_win.h"
 #include "ui_icons.h"
+#include "ui_export.h"
 #include "ui_panels.h"
+#include "watermark.h"
 
 // ---------------------------------------------------------------- shared helpers
 bool aiCachedEmbedding(const std::string& path, float* emb) {
@@ -244,7 +246,7 @@ void CullView::setFolder(const std::string& f) {
   searchMatches_ = 0;
   selected_ = -1;
   clearThumbs();
-  an_.startFolder(f, false);
+  an_.startFolder(f, false, rs_.sports);
 }
 
 void CullView::addRefs(const std::vector<std::string>& files) {
@@ -268,17 +270,41 @@ void CullView::onDrop(const std::vector<std::string>& paths) {
   if (!imgs.empty()) addRefs(imgs);  // dropped photos become references
 }
 
+// Runners: nobody may be left without a photo, so everyone's best is shown, not a top 10.
+void CullView::setSports(bool on) {
+  rs_.sports = on;
+  if (on) rs_.dedupe = showAll_ = true;
+  else rs_.keep = 1;
+  groups_ = on ? ai::groupRunners(photos_) : ai::groupDuplicates(photos_);
+  rankDirty_ = true;
+  bool unknown = false;  // analysed by an older version, which did not look at the people
+  for (const ai::PhotoInfo& p : photos_) unknown |= p.hasAi && p.persons < 0;
+  if (on && unknown && !folder_.empty() && !an_.running() && !saving()) an_.startFolder(folder_, false, true);
+}
+
 int CullView::shownCount() const { return showAll_ ? (int)ranked_.size() : std::min(topN_, (int)ranked_.size()); }
+
+std::vector<std::string> CullView::shownPaths() const {
+  std::vector<std::string> out;
+  for (int i = 0, n = shownCount(); i < n; i++)
+    if (!excluded_.count(ranked_[i].idx)) out.push_back(photos_[ranked_[i].idx].path);
+  return out;
+}
 
 void CullView::pump(CullHost& h, StyleLibrary& lib) {
   frame_++;
   loadsThisFrame_ = 0;
   wantFrames_ = false;
   pumpSave(h);
-  if (an_.poll()) {
+  if (!saving() && an_.poll()) {  // saving works through the list by place
     clearThumbs();
+    std::unordered_set<std::string> out;  // left out by the user: still so after another look at the folder
+    for (int i : excluded_) out.insert(photos_[i].path);
     photos_ = an_.takeResults();
-    groups_ = ai::groupDuplicates(photos_);
+    excluded_.clear();
+    for (size_t i = 0; i < photos_.size() && !out.empty(); i++)
+      if (out.count(photos_[i].path)) excluded_.insert((int)i);
+    groups_ = rs_.sports ? ai::groupRunners(photos_) : ai::groupDuplicates(photos_);
     device_ = an_.message();
     rankDirty_ = true;
     selected_ = photos_.empty() ? -1 : 0;
@@ -482,6 +508,26 @@ void CullView::drawControls(CullHost& h, StyleLibrary& lib) {
   }
   uiCardEnd();
 
+  uiCardBegin("##ckind", tr(T_CullKind), false);
+  const char* kinds[2] = {tr(T_CullGeneral), tr(T_CullSports)};
+  ImGui::BeginDisabled(saving() || an_.running());
+  int kind = uiSegmented("cullkind", kinds, 2, rs_.sports ? 1 : 0);
+  if (kind >= 0 && (kind == 1) != rs_.sports) setSports(kind == 1);
+  ImGui::EndDisabled();
+  if (rs_.sports) {
+    uiHint(tr(T_KeepPerRunner));
+    for (int n : {1, 2, 3}) {
+      if (n > 1) ImGui::SameLine();
+      char b[8];
+      snprintf(b, sizeof(b), "%d##keep", n);
+      if (uiPill(b, rs_.dedupe && rs_.keep == n)) rs_.keep = n, rs_.dedupe = true, rankDirty_ = true;
+    }
+    ImGui::SameLine();
+    if (uiPill(trId(T_All, "keepall"), !rs_.dedupe)) rs_.dedupe = false, rankDirty_ = true;
+    uiHint(tr(T_CullSportsHint));
+  }
+  uiCardEnd();
+
   uiCardBegin("##ctop", tr(T_ShowTop), false);
   ImGui::SetNextItemWidth(96 * s);
   if (ImGui::InputInt("##topn", &topN_, 1, 10)) topN_ = std::max(1, topN_), showAll_ = false;
@@ -493,7 +539,7 @@ void CullView::drawControls(CullHost& h, StyleLibrary& lib) {
   }
   ImGui::SameLine();
   if (uiPill(tr(T_All), showAll_)) showAll_ = true;
-  if (ImGui::Checkbox(trId(T_Dedupe, "dedupe"), &rs_.dedupe)) rankDirty_ = true;
+  if (!rs_.sports && ImGui::Checkbox(trId(T_Dedupe, "dedupe"), &rs_.dedupe)) rankDirty_ = true;
   uiCardEnd();
   uiCardBegin("##cweights", tr(T_Weights), false);
   if (weightSlider(T_Technical, "wt", &rs_.wTech, 30)) rankDirty_ = true;
@@ -609,25 +655,32 @@ static std::string extOf(const std::string& name) {
 
 // Full-size render of an edited photo, the same way the editor exports it: AI region masks,
 // highlight recovery, magic-eraser patches and photo layers included.
-static bool renderEditedImpl(Renderer& R, const std::string& path, const EditParams& p, const std::string& sc, ImageData& img,
-                             std::vector<uint8_t>& rgb, int& w, int& h, std::string& err) {
-  if (!R.upload(img, err)) return false;
-  R.clearMask();
-  R.clearRecover();
-  if (p.recover > 0) {
-    ai::Recovery rec;
-    if (ai::recoverFile(path, nullptr, true, rec, err) && rec.valid()) R.setRecover(rec.rgba.data(), rec.w, rec.h);
-  }
+void prepareEdited(const std::string& path, const EditParams& p, EditAssets& out) {
+  std::string err;
+  out.done = true;
+  if (p.recover <= 0 && !anyLayer(p)) return;
+  static std::mutex mu;  // the models are big: one photo at a time
+  std::lock_guard<std::mutex> lk(mu);
+  if (p.recover > 0) ai::recoverFile(path, nullptr, true, out.rec, err);
   if (anyLayer(p)) {
     ai::SegResult seg;
     std::vector<float> guide;
-    std::vector<uint8_t> mask;
-    int mw = 0, mh = 0;
-    if (ai::segmentFile(path, seg, guide, mw, mh, err)) {
-      ai::buildMasks(seg, guide, mw, mh, p.layers, mask);
-      R.setMask(mask.data(), mw, mh);
-    }
+    if (ai::segmentFile(path, seg, guide, out.mw, out.mh, err)) ai::buildMasks(seg, guide, out.mw, out.mh, p.layers, out.mask);
   }
+}
+
+static bool renderEditedImpl(Renderer& R, const std::string& path, const EditParams& p, const std::string& sc, ImageData& img,
+                             std::vector<uint8_t>& rgb, int& w, int& h, std::string& err, int longEdge, const EditAssets* pre) {
+  if (!R.upload(img, err)) return false;
+  R.clearMask();
+  R.clearRecover();
+  EditAssets own;
+  if (!pre || !pre->done) {
+    prepareEdited(path, p, own);
+    pre = &own;
+  }
+  if (pre->rec.valid()) R.setRecover(pre->rec.rgba.data(), pre->rec.w, pre->rec.h);
+  if (!pre->mask.empty()) R.setMask(pre->mask.data(), pre->mw, pre->mh);
   HealStore hs;
   LayerStore ls;
   if (p.heals > 0) {
@@ -642,6 +695,11 @@ static bool renderEditedImpl(Renderer& R, const std::string& path, const EditPar
   Geometry g = computeGeometry(p, R.srcW(), R.srcH(), R.orientation(), false);
   w = g.outW;
   h = g.outH;
+  if (longEdge > 0 && longEdge < std::max(w, h)) {
+    double s = (double)longEdge / std::max(w, h);
+    w = std::max(1, (int)std::lround(w * s));
+    h = std::max(1, (int)std::lround(h * s));
+  }
   rgb.assign((size_t)w * h * 3, 0);
   R.exportBegin(p, w, h);
   while (!R.exportStep(rgb.data())) {}
@@ -653,9 +711,9 @@ static bool renderEditedImpl(Renderer& R, const std::string& path, const EditPar
 }
 
 bool renderEdited(Renderer& R, const std::string& path, const EditParams& p, const std::string& sc, ImageData& img,
-                  std::vector<uint8_t>& rgb, int& w, int& h, std::string& err) {
+                  std::vector<uint8_t>& rgb, int& w, int& h, std::string& err, int longEdge, const EditAssets* pre) {
   try {
-    return renderEditedImpl(R, path, p, sc, img, rgb, w, h, err);
+    return renderEditedImpl(R, path, p, sc, img, rgb, w, h, err, longEdge, pre);
   } catch (const std::exception&) {  // one photo too big for the memory must not end a batch, or the app
     err = "out of memory";
     R.dropAllLayers();
@@ -724,6 +782,7 @@ void CullView::pumpSave(CullHost& h) {
       return;
     }
     J.out = freePath(J.dst, fileStem(src), ".jpg");
+    J.photo = src;
     J.ready = false;
     J.stage = 1;
     Renderer* R = h.aiRenderer();
@@ -750,7 +809,7 @@ void CullView::pumpSave(CullHost& h) {
       J.stage = 3;
       J.th = std::thread([&J]() {
         try {
-          J.ok = writeImage(J.out, J.rgb.data(), J.w, J.h, false, 92, J.err);
+          J.ok = applyWatermark(J.rgb, J.w, J.h, J.err) && writeImage(J.out, J.rgb.data(), J.w, J.h, false, 92, J.err, J.photo);
         } catch (const std::exception& e) {
           J.ok = false;
           J.err = e.what();
@@ -794,6 +853,12 @@ void CullView::drawSaveBar(CullHost& h) {
     for (int i : pk) paths.push_back(photos_[i].path);
     h.autoEdit(paths);
   }
+  ImGui::SameLine();
+  if (ImGui::Button(trId(T_ExpManyBtn, "exportpicks")) && h.exportMany) {
+    std::vector<std::string> paths;
+    for (int i : pk) paths.push_back(photos_[i].path);
+    h.exportMany(paths);
+  }
   ImGui::EndDisabled();
   ImGui::SameLine();
   ImGui::AlignTextToFramePadding();
@@ -820,6 +885,11 @@ void CullView::drawSaveBar(CullHost& h) {
     if (ImGui::RadioButton(tr(T_SaveRender), saveRender_)) saveRender_ = true;
     ImGui::Indent(26 * s);
     uiHint(tr(T_SaveRenderHint));
+    if (saveRender_) {
+      uiWatermark(h.hwnd, s);
+      uiHint(tr(T_WmSaveHint));
+      uiMetaOptions(s);
+    }
     ImGui::Unindent(26 * s);
     if (ImGui::RadioButton(tr(T_SaveCopy), !saveRender_)) saveRender_ = false;
     ImGui::Indent(26 * s);
@@ -903,7 +973,7 @@ void CullView::drawGrid(CullHost& h) {
           if (!excluded_.erase(e.idx)) excluded_.insert(e.idx);
         }
         bool out = excluded_.count(e.idx) != 0;
-        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) h.openInEditor(p.path);
+        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) h.openInEditor(p.path, shownPaths());
         bool sel = i == selected_;
         ImVec2 a(p0.x + 6 * s, p0.y + 6 * s), b(p0.x + cell - 6 * s, p0.y + cell - 6 * s);
         dl->AddRectFilled(a, b, sel ? pal::kFrame : (hov ? pal::kHover : pal::kCard), 2.f * s);
@@ -1021,9 +1091,9 @@ void CullView::drawDetail(CullHost& h) {
                          tr(kReasonKeys[k]));
     }
   if (p.faces > 0) ImGui::TextDisabled("%s: %d", tr(T_Faces), p.faces);
-  if (e.groupSize > 1) ImGui::TextDisabled("%s %d %s", tr(T_BurstOf), e.groupSize, tr(T_PhotosUnit));
+  if (e.groupSize > 1) ImGui::TextDisabled("%s %d %s", tr(rs_.sports ? T_RunnerOf : T_BurstOf), e.groupSize, tr(T_PhotosUnit));
   uiCardEnd();
-  if (uiPrimaryButton(trId(T_OpenInEditor, "openedit"))) h.openInEditor(p.path);
+  if (uiPrimaryButton(trId(T_OpenInEditor, "openedit"))) h.openInEditor(p.path, shownPaths());
   if (p.hasAi && ImGui::Button(trId(T_SimilarTo, "similar"), ImVec2(-FLT_MIN, 0))) {
     std::memcpy(qEmb_, p.emb, sizeof(qEmb_));
     searchLabel_ = fileName(p.path);
@@ -1113,6 +1183,6 @@ void CullView::draw(CullHost& h, StyleLibrary& lib) {
     int n = shownCount();
     if (ImGui::IsKeyPressed(ImGuiKey_RightArrow)) selected_ = std::min(n - 1, selected_ + 1);
     if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) selected_ = std::max(0, selected_ - 1);
-    if (ImGui::IsKeyPressed(ImGuiKey_Enter) && selected_ >= 0) h.openInEditor(photos_[ranked_[selected_].idx].path);
+    if (ImGui::IsKeyPressed(ImGuiKey_Enter) && selected_ >= 0) h.openInEditor(photos_[ranked_[selected_].idx].path, shownPaths());
   }
 }

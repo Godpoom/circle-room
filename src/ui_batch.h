@@ -63,5 +63,5 @@ class AutoBatch {
   int gw_ = 0, gh_ = 0, w_ = 0, h_ = 0;
   ImageData img_;
   std::vector<uint8_t> rgb_;
-  std::string err_, out_;
+  std::string err_, out_, photo_;
 };

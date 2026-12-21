@@ -11,14 +11,21 @@
 #include <wincodec.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <new>
 
+#include "color_profile.h"
+#include "i18n.h"
+#include "image_io.h"
 #include "platform_win.h"
 #include "raw_decode.h"
 
 namespace ai {
+
+static const GUID kContainerHeif = {0xe1e62521, 0x6787, 0x405b, {0xa3, 0x39, 0x50, 0x07, 0x15, 0xb5, 0x76, 0x3f}};
 
 // IWICBitmapSourceTransform is missing from MinGW's wincodec.h; layout per the Windows SDK.
 static const GUID kIID_SourceTransform = {0x3b16811b, 0x6a43, 0x4ec9, {0xb7, 0x13, 0x3d, 0x5a, 0x0c, 0x13, 0xb9, 0x40}};
@@ -59,6 +66,38 @@ struct WicScope {
 };
 }  // namespace
 
+// The profile inside a frame; adobe: the camera's EXIF mark for AdobeRGB, which has no profile.
+static std::vector<uint8_t> frameProfile(IWICImagingFactory* f, IWICBitmapFrameDecode* fr, bool& adobe) {
+  std::vector<uint8_t> icc;
+  adobe = false;
+  UINT n = 0;
+  if (FAILED(fr->GetColorContexts(0, nullptr, &n)) || n == 0) return icc;
+  n = std::min(n, 4u);
+  ComPtr<IWICColorContext> c[4];
+  IWICColorContext* list[4] = {};
+  for (UINT i = 0; i < n; i++) {
+    if (FAILED(f->CreateColorContext(&c[i]))) return icc;
+    list[i] = c[i].p;
+  }
+  UINT got = 0;
+  if (FAILED(fr->GetColorContexts(n, list, &got))) return icc;
+  for (UINT i = 0; i < std::min(n, got); i++) {
+    WICColorContextType type = WICColorContextUninitialized;
+    if (FAILED(list[i]->GetType(&type))) continue;
+    UINT len = 0, exif = 0;
+    if (type == WICColorContextProfile && icc.empty() && SUCCEEDED(list[i]->GetProfileBytes(0, nullptr, &len)) && len > 0 &&
+        len <= (4u << 20)) {
+      icc.resize(len);
+      if (FAILED(list[i]->GetProfileBytes(len, icc.data(), &len))) icc.clear();
+    } else if (type == WICColorContextExifColorSpace && SUCCEEDED(list[i]->GetExifColorSpace(&exif)) && exif == 2) {
+      adobe = true;
+    }
+  }
+  return icc;
+}
+
+static bool isHeif(const uint8_t* d, size_t n) { return n > 12 && std::memcmp(d + 4, "ftyp", 4) == 0; }
+
 static int readOrientation(IWICMetadataQueryReader* qr) {
   const wchar_t* keys[] = {L"/app1/ifd/{ushort=274}", L"/ifd/{ushort=274}"};
   for (const wchar_t* k : keys) {
@@ -71,6 +110,16 @@ static int readOrientation(IWICMetadataQueryReader* qr) {
     }
   }
   return 1;
+}
+
+// Cameras set to AdobeRGB write no profile, only this mark ("R03").
+static bool readAdobeMark(IWICMetadataQueryReader* qr) {
+  PROPVARIANT v;
+  PropVariantInit(&v);
+  bool adobe = SUCCEEDED(qr->GetMetadataByName(L"/app1/ifd/exif/interop/{ushort=1}", &v)) && v.vt == VT_LPSTR && v.pszVal &&
+               std::strncmp(v.pszVal, "R03", 3) == 0;
+  PropVariantClear(&v);
+  return adobe;
 }
 
 static int64_t readShotTime(IWICMetadataQueryReader* qr) {
@@ -166,11 +215,17 @@ static bool decodeScaledImpl(const std::string& path, int maxDim, SmallImage& ou
   }
   int orient = 1;
   int64_t shot = 0;
+  bool adobe = false;
+  std::vector<uint8_t> icc = frameProfile(f, fr.p, adobe);
   {
     ComPtr<IWICMetadataQueryReader> qr;
     if (SUCCEEDED(fr->GetMetadataQueryReader(&qr))) {
-      orient = readOrientation(qr.p);
+      GUID container{};
+      // HEIC rotates the picture itself; its EXIF orientation is only a note.
+      bool heif = SUCCEEDED(dec->GetContainerFormat(&container)) && IsEqualGUID(container, kContainerHeif);
+      if (!heif) orient = readOrientation(qr.p);
       shot = readShotTime(qr.p);
+      adobe = adobe || readAdobeMark(qr.p);
     }
   }
   // Largest power-of-two reduction that keeps the long edge >= maxDim.
@@ -218,6 +273,8 @@ static bool decodeScaledImpl(const std::string& path, int maxDim, SmallImage& ou
     }
   }
   for (size_t i = 0; i < im.rgb.size(); i += 3) std::swap(im.rgb[i], im.rgb[i + 2]);  // BGR -> RGB
+  ColorFix fix = !icc.empty() ? colorFixFromIcc(icc.data(), icc.size()) : adobe ? colorFixAdobeRgb() : ColorFix();
+  if (fix.active) fix.apply8(im.rgb);  // the same colours the editor shows
   applyOrientation(im, orient);
   fitLongEdge(im, maxDim, out);
   if (info) {
@@ -295,3 +352,80 @@ void fitLongEdge(const SmallImage& in, int maxDim, SmallImage& out) {
 }
 
 }  // namespace ai
+
+bool isWicImage(const uint8_t* d, size_t n) {
+  if (!d || n < 16) return false;
+  if (std::memcmp(d, "II*\0", 4) == 0 || std::memcmp(d, "MM\0*", 4) == 0) return true;  // TIFF
+  if (std::memcmp(d, "II\xBC", 3) == 0) return true;                                      // JPEG XR
+  if (std::memcmp(d, "RIFF", 4) == 0 && std::memcmp(d + 8, "WEBP", 4) == 0) return true;
+  return ai::isHeif(d, n);
+}
+
+static bool loadWicImpl(const std::vector<unsigned char>& file, uint64_t maxPixels, ImageData& out, std::vector<uint8_t>& icc,
+                        std::string& err) {
+  using namespace ai;
+  const bool heif = isHeif(file.data(), file.size());
+  WicScope wic;
+  IWICImagingFactory* f = wic.f;
+  if (!f) { err = "WIC unavailable"; return false; }
+  if (file.size() > (size_t)INT_MAX) { err = "file too large"; return false; }
+  auto noCodec = [&] { err = heif ? tr(T_NeedHevc) : "unsupported or unreadable image"; return false; };
+  ComPtr<IWICStream> st;
+  ComPtr<IWICBitmapDecoder> dec;
+  if (FAILED(f->CreateStream(&st)) || FAILED(st->InitializeFromMemory((BYTE*)file.data(), (DWORD)file.size())) ||
+      FAILED(f->CreateDecoderFromStream(st.p, nullptr, WICDecodeMetadataCacheOnDemand, &dec)))
+    return noCodec();
+  ComPtr<IWICBitmapFrameDecode> fr;
+  if (FAILED(dec->GetFrame(0, &fr))) return noCodec();
+  UINT W = 0, H = 0;
+  if (FAILED(fr->GetSize(&W, &H)) || W == 0 || H == 0 || W > kMaxSide || H > kMaxSide || (uint64_t)W * H > maxPixels) {
+    err = "image dimensions out of range";
+    return false;
+  }
+  // No real photo packs this many pixels into a byte: refuse before asking for gigabytes.
+  if ((uint64_t)W * H > (16u << 20) && (uint64_t)W * H / file.size() > 20000) {
+    err = "image data incomplete";
+    return false;
+  }
+  WICPixelFormatGUID pf = GUID_WICPixelFormatUndefined;
+  fr->GetPixelFormat(&pf);
+  UINT bits = 24, channels = 3;
+  ComPtr<IWICComponentInfo> ci;
+  ComPtr<IWICPixelFormatInfo> pi;
+  if (SUCCEEDED(f->CreateComponentInfo(pf, &ci)) && SUCCEEDED(ci->QueryInterface(IID_PPV_ARGS(&pi)))) {
+    pi->GetBitsPerPixel(&bits);
+    pi->GetChannelCount(&channels);
+  }
+  const bool deep = channels > 0 && bits / channels > 8;
+  ComPtr<IWICFormatConverter> cv;
+  if (FAILED(f->CreateFormatConverter(&cv)) ||
+      FAILED(cv->Initialize(fr.p, deep ? GUID_WICPixelFormat48bppRGB : GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone,
+                            nullptr, 0, WICBitmapPaletteTypeCustom))) {
+    err = "unsupported pixel format";
+    return false;
+  }
+  const UINT stride = W * 3 * (deep ? 2 : 1);
+  if (deep) out.px16.resize((size_t)W * H * 3);
+  else out.px8.resize((size_t)W * H * 3);
+  uint8_t* px = deep ? (uint8_t*)out.px16.data() : out.px8.data();
+  const UINT kBand = 512;  // one call counts bytes in 32 bits
+  for (UINT y = 0; y < H; y += kBand) {
+    WICRect rc = {0, (INT)y, (INT)W, (INT)std::min(kBand, H - y)};
+    if (FAILED(cv->CopyPixels(&rc, stride, stride * (UINT)rc.Height, px + (size_t)y * stride))) return noCodec();
+  }
+  if (!deep)
+    for (size_t i = 0; i < out.px8.size(); i += 3) std::swap(out.px8[i], out.px8[i + 2]);  // BGR -> RGB
+  bool adobe = false;
+  icc = frameProfile(f, fr.p, adobe);
+  out.is16 = deep;
+  out.w = (int)W;
+  out.h = (int)H;
+  return true;
+}
+
+bool loadWicImage(const std::vector<unsigned char>& file, uint64_t maxPixels, ImageData& out, std::vector<uint8_t>& icc,
+                  std::string& err) {
+  if (loadWicImpl(file, maxPixels, out, icc, err)) return true;
+  out.release();
+  return false;
+}

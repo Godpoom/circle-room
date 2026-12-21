@@ -12,12 +12,14 @@
 #include <winsock2.h>
 #include <process.h>
 #include <thread>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "agent_log.h"
 #include "ai/style_match.h"
 #include "ai/tokenizers.h"
+#include "color_profile.h"
 #include "curves.h"
 #include "history.h"
 #include "http_client.h"
@@ -31,12 +33,15 @@
 #include "raw_decode.h"
 #include "updater.h"
 #include "ai/cache.h"
+#include "ai/cull.h"
 #include "ai/wic_decode.h"
 #include "image_io.h"
 #include "layers.h"
 #include "params.h"
+#include "photo_meta.h"
 #include "platform_win.h"
 #include "selftest.h"
+#include "watermark.h"
 
 namespace {
 
@@ -109,7 +114,32 @@ void testCache(const std::string& dir) {
   readFileBytes(folder + "\\.photoeditor_ai", full);
   full.resize(full.size() - 100);
   writeBytes(folder + "\\.photoeditor_ai", std::vector<uint8_t>(full.begin(), full.end()));
-  check(!ai::loadCache(folder, out) && out.empty(), "truncated cache is rejected");
+  ai::CacheState st;
+  check(ai::loadCache(folder, out, &st) && out.size() == 1 && out[0].aesthetic == 5.f && !st.clean,
+        "a cache cut short keeps the records before the cut");
+  full[full.size() / 4] ^= 0x40;
+  writeBytes(folder + "\\.photoeditor_ai", std::vector<uint8_t>(full.begin(), full.end()));
+  check(ai::loadCache(folder, out, &st) && out.empty() && !st.clean, "a damaged record is noticed");
+  // Adding to the file: newer records win, and nothing already written is written again.
+  items[1].aesthetic = 6.f;
+  items[2].persons = 2;
+  items[2].people.resize(2);
+  items[2].people[1].size = 0.25f;
+  items[2].people[1].look[1][3] = 200;
+  deleteFileU(folder + "\\.photoeditor_ai");
+  bool added = ai::appendCache(folder, items, 0);
+  unsigned long long one = 0, two = 0;
+  long long when = 0;
+  fileInfo(folder + "\\.photoeditor_ai", one, when);
+  items[0].aesthetic = 9.f;
+  added = ai::appendCache(folder, {items[0]}, 0) && added;
+  fileInfo(folder + "\\.photoeditor_ai", two, when);
+  check(added && ai::loadCache(folder, out, &st) && st.clean && st.records == 4 && out.size() == 3 && out[0].aesthetic == 9.f &&
+            two - one < one / 2,
+        "photos are added to the end of the cache and the newest record counts");
+  check(out[2].persons == 2 && out[2].people.size() == 2 && out[2].people[1].size == 0.25f && out[2].people[1].look[1][3] == 200 &&
+            out[0].persons == -1,
+        "what people wear is kept");
   // 4. thumbnails: slices outside the file or absurdly large are refused
   std::vector<uint8_t> thumbs(1000, 7);
   writeBytes(folder + "\\.photoeditor_thumbs", thumbs);
@@ -441,6 +471,13 @@ void testHostileText(const std::string& dir) {
   auto it = std::search(raw.begin(), raw.end(), from.begin(), from.end());
   bool found = it != raw.end();
   if (found) std::copy(to.begin(), to.end(), it);
+  if (found) {  // a forger would fix the record's checksum too
+    size_t body = (size_t)(it - raw.begin()) - 4;
+    uint32_t len, sum = 2166136261u;
+    std::memcpy(&len, &raw[body - 8], 4);
+    for (size_t k = 0; k < len && body + k < raw.size(); k++) sum = (sum ^ raw[body + k]) * 16777619u;
+    std::memcpy(&raw[body - 4], &sum, 4);
+  }
   writeBytes(folder + "\\.photoeditor_ai", std::vector<uint8_t>(raw.begin(), raw.end()));
   check(found && ai::loadCache(folder, got) && got.size() == 1, "a cache entry pointing outside its folder is dropped");
 }
@@ -985,6 +1022,453 @@ void testUpdater(const std::string& dir) {
   check(!zipList(zp, es, err), "a file that is not a zip is refused");
 }
 
+// Camera information and colour profiles: what goes into an exported file, and hostile input.
+struct TiffMaker {  // little-endian IFD writer for the tests
+  std::vector<uint8_t> ents, tail;
+  uint32_t base;
+  int count = 0;
+  explicit TiffMaker(uint32_t at, int entries) : base(at + 2 + entries * 12 + 4) {}
+  void tag(unsigned id, unsigned type, uint32_t n, const std::vector<uint8_t>& v) {
+    for (uint32_t x : {id, type}) {
+      ents.push_back((uint8_t)x);
+      ents.push_back((uint8_t)(x >> 8));
+    }
+    put32(ents, n);
+    if (v.size() <= 4) {
+      for (size_t i = 0; i < 4; i++) ents.push_back(i < v.size() ? v[i] : 0);
+    } else {
+      put32(ents, base + (uint32_t)tail.size());
+      tail.insert(tail.end(), v.begin(), v.end());
+    }
+    count++;
+  }
+  void text(unsigned id, std::string s) {
+    s += '\0';
+    tag(id, 2, (uint32_t)s.size(), std::vector<uint8_t>(s.begin(), s.end()));
+  }
+  void number(unsigned id, uint32_t v) { tag(id, 4, 1, {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)}); }
+  std::vector<uint8_t> done() const {
+    std::vector<uint8_t> b = {(uint8_t)count, 0};
+    b.insert(b.end(), ents.begin(), ents.end());
+    put32(b, 0);
+    b.insert(b.end(), tail.begin(), tail.end());
+    return b;
+  }
+};
+std::vector<uint8_t> tiffOf(const std::vector<uint8_t>& ifd) {
+  std::vector<uint8_t> b = {'I', 'I', 42, 0, 8, 0, 0, 0};
+  b.insert(b.end(), ifd.begin(), ifd.end());
+  return b;
+}
+std::vector<uint8_t> box(const char* type, const std::vector<uint8_t>& data) {
+  std::vector<uint8_t> b;
+  putBE32(b, (uint32_t)data.size() + 8);
+  for (int i = 0; i < 4; i++) b.push_back((uint8_t)type[i]);
+  b.insert(b.end(), data.begin(), data.end());
+  return b;
+}
+std::string tagOf(const std::vector<MetaTag>& v, unsigned id) {
+  for (const MetaTag& t : v)
+    if (t.id == id) return std::string(t.v.begin(), t.v.end()).c_str();
+  return "";
+}
+
+// A plain picture with someone in it: a face box, a top and legs in the given colours.
+ai::Person dressed(ai::SmallImage& im, float cx, float y, float h, const int top[3], const int legs[3]) {
+  auto box = [&](float x0, float y0, float x1, float y1, const int c[3]) {
+    for (int yy = std::max(0, (int)y0); yy < std::min(im.h, (int)y1); yy++)
+      for (int xx = std::max(0, (int)x0); xx < std::min(im.w, (int)x1); xx++)
+        for (int k = 0; k < 3; k++) im.rgb[((size_t)yy * im.w + xx) * 3 + k] = (uint8_t)c[k];
+  };
+  box(cx - h, y + 1.2f * h, cx + h, y + 3.6f * h, top);
+  box(cx - h, y + 3.6f * h, cx + h, y + 5.8f * h, legs);
+  std::vector<ai::Person> p;
+  int n = 0;
+  ai::describePeople(im, {{cx - h * 0.4f, y, h * 0.8f, h, 0.9f}}, p, n);
+  return p.empty() ? ai::Person() : p[0];
+}
+
+void testRunners() {
+  printf("telling runners apart\n");
+  const int red[3] = {200, 40, 40}, redDim[3] = {160, 34, 32}, blue[3] = {40, 60, 200}, black[3] = {25, 25, 28}, white[3] = {235, 235, 230},
+            navy[3] = {22, 30, 70};
+  auto person = [&](const int* top, const int* legs, float h = 60.f, float cx = 300.f, float y = 60.f) {
+    ai::SmallImage im;
+    im.w = 768;
+    im.h = 512;
+    im.rgb.assign((size_t)im.w * im.h * 3, 120);
+    return dressed(im, cx, y, h, top, legs);
+  };
+  ai::Person a = person(red, black);
+  check(ai::samePerson(a, person(redDim, black, 64.f, 340.f), 0.f), "the same clothes, dimmer light, a step closer: the same runner");
+  check(!ai::samePerson(a, person(blue, black), 0.f), "another top: someone else");
+  check(!ai::samePerson(a, person(red, white), 0.f), "the same top, other shorts: someone else");
+  check(!ai::samePerson(person(black, black), person(navy, black), 0.f), "navy is not black");
+  check(!ai::samePerson(person(red, black, 80.f), a, 1.f), "the same clothes but suddenly further away: the next runner");
+  check(!ai::samePerson(person(red, black, 60.f, 300.f, 450.f), person(red, black, 60.f, 300.f, 450.f), 0.f),
+        "only a face in the picture: not enough to say");
+  // Whole bursts. All photos look alike to CLIP (the same road), as in a real race.
+  std::vector<ai::PhotoInfo> ph;
+  auto shoot = [&](long long t, std::vector<ai::Person> who) {
+    ai::PhotoInfo p;
+    p.path = "p" + std::to_string(1000 + ph.size());
+    p.shot = t;
+    p.hasAi = true;
+    p.emb[0] = 1.f;
+    p.persons = (int)who.size();
+    p.people = std::move(who);
+    ph.push_back(p);
+  };
+  ai::Person b = person(blue, black), c = person(white, navy);
+  shoot(100, {a}), shoot(100, {a}), shoot(101, {a});  // 0 1 2: one burst
+  shoot(101, {b}), shoot(102, {b});                   // 3 4: the next runner, in the same second
+  shoot(103, {a, b}), shoot(103, {b, a});             // 5 6: two together, any order
+  shoot(104, {a, c});                                 // 7: someone new beside a
+  shoot(300, {a});                                    // 8: much later
+  shoot(301, {});                                     // 9: nobody's face seen
+  std::vector<int> g = ai::groupRunners(ph);
+  check(g[0] == g[1] && g[1] == g[2] && g[3] == g[4] && g[5] == g[6], "photos of one pass stay together");
+  std::set<int> ids(g.begin(), g.end());
+  check(ids.size() == 6 && g[0] != g[3] && g[4] != g[5] && g[6] != g[7] && g[2] != g[8], "different people are never put together");
+  std::vector<int> old = ai::groupDuplicates(ph);
+  check(old[0] == old[3], "(the general grouping does put them together: the reason for this mode)");
+  ai::RankSettings rs;
+  rs.sports = true;
+  std::set<int> seen;
+  auto r1 = ai::rankPhotos(ph, g, {}, rs);
+  for (const auto& e : r1) seen.insert(e.group);
+  rs.keep = 2;
+  check(r1.size() == 6 && seen == ids && ai::rankPhotos(ph, g, {}, rs).size() == 9, "every runner keeps a photo, or as many as asked for");
+}
+
+void testCopySettings() {
+  printf("copy and paste of settings\n");
+  EditParams src, dst;
+  // Every number of the source differs from the target, so a field left out (or taken by mistake) shows.
+  deserializeParams("exposure=1\ncontrast=11\nhighlights=12\nshadows=13\nwhites=14\nblacks=15\ntemp=16\ntint=17\nvibrance=18\n"
+                    "saturation=19\ntexture=20\nclarity=21\ndehaze=22\nsharpAmount=23\nsharpRadius=2\nsharpMasking=24\nnrLum=25\n"
+                    "nrColor=26\nvigAmount=27\nvigMidpoint=28\nvigFeather=29\nvigRoundness=30\ngrainAmount=31\ngrainSize=32\n"
+                    "grainRoughness=33\nhslHue2=34\nhslSat3=35\nhslLum4=36\ngrade1Hue=37\ngrade1Sat=38\ngrade1Lum=39\n"
+                    "gradeBlending=40\ngradeBalance=41\ncurve0=0,0.1;1,0.9\ncropX=0.1\ncropW=0.5\nstraighten=3\nrotate90=1\n"
+                    "layer0Enabled=1\nlayer0Region=1\nlayer0Exposure=1\nrecover=50\nheals=2\nimg0Enabled=1\nimg0Id=1\n", src, true);
+  deserializeParams("recover=20\nheals=1\nimg2Enabled=1\nimg2Id=5\nimg2Path=C:\\x.jpg\n", dst, true);
+  const EditParams was = dst;
+  EditParams all = dst;
+  copySettings(all, src, COPY_ALL);
+  EditParams want = src;  // everything, except what belongs to one photo
+  want.recover = was.recover;
+  want.heals = was.heals;
+  std::memcpy(want.img, was.img, sizeof(want.img));
+  check(sameParams(all, want), "all groups together cover every setting; layers, eraser and highlight rebuild stay");
+  EditParams one = dst;
+  for (unsigned g = 1; g <= COPY_CROP; g <<= 1) copySettings(one, src, g);
+  check(sameParams(one, all), "the groups one by one give the same");
+  EditParams none = dst;
+  copySettings(none, src, 0);
+  check(sameParams(none, was), "no group: nothing changes");
+  EditParams def = dst;
+  copySettings(def, src, COPY_DEFAULT);
+  check(def.exposure == 1.f && def.grade[1].sat == 38.f && def.cropW == 1.f && def.rotate90 == 0 && !def.layers[0].enabled,
+        "the usual paste leaves crop and AI regions alone");
+}
+
+void testWatermark(const std::string& dir) {
+  printf("watermark\n");
+  const WatermarkOptions saved = watermarkOptions();
+  const int W = 900, H = 600;
+  auto marked = [&](const WatermarkOptions& o, int& x0, int& y0, int& x1, int& y1) {  // where pixels changed
+    std::vector<uint8_t> px((size_t)W * H * 3, 100);
+    std::string err;
+    bool ok = applyWatermark(px.data(), W, H, o, err);
+    x0 = W, y0 = H, x1 = y1 = -1;
+    for (int y = 0; y < H; y++)
+      for (int x = 0; x < W; x++)
+        if (px[((size_t)y * W + x) * 3] != 100) x0 = std::min(x0, x), x1 = std::max(x1, x), y0 = std::min(y0, y), y1 = std::max(y1, y);
+    return ok;
+  };
+  WatermarkOptions o;
+  o.on = true;
+  std::string err;
+  int x0, y0, x1, y1;
+  check(!marked(o, x0, y0, x1, y1) && x1 < 0, "no text: refused, picture untouched");
+  // A logo: left half opaque red, right half clear.
+  std::vector<uint8_t> logo(200 * 100 * 4, 0);
+  for (int y = 0; y < 100; y++)
+    for (int x = 0; x < 100; x++) logo[(y * 200 + x) * 4] = 255, logo[(y * 200 + x) * 4 + 3] = 255;
+  std::string lp = dir + "\\logo.png";
+  check(writePngRgba(lp, logo.data(), 200, 100, err), "logo file for the test");
+  o.kind = WM_LOGO;
+  o.logo = lp;
+  o.size = 20.f;  // 180 x 90 on this picture; only its left half has ink
+  o.margin = 2.f;
+  o.opacity = 100.f;
+  bool ok = true;
+  for (int pos = 0; pos < 9; pos++) {
+    o.pos = pos;
+    int lx = pos % 3 == 0 ? 18 : pos % 3 == 1 ? 360 : W - 18 - 180, ly = pos / 3 == 0 ? 18 : pos / 3 == 1 ? 255 : H - 18 - 90;
+    ok = marked(o, x0, y0, x1, y1) && std::abs(x0 - lx) <= 1 && std::abs(y0 - ly) <= 1 && std::abs(x1 - (lx + 89)) <= 1 &&
+         std::abs(y1 - (ly + 89)) <= 1 && ok;
+  }
+  check(ok, "nine places, right size and margin, clear parts stay clear");
+  {
+    std::vector<uint8_t> px((size_t)W * H * 3, 100);
+    o.pos = 4;
+    o.opacity = 50.f;
+    applyWatermark(px.data(), W, H, o, err);
+    const uint8_t* p = &px[((size_t)300 * W + 400) * 3];
+    check(std::abs(p[0] - 178) <= 1 && std::abs(p[1] - 50) <= 1, "half opacity mixes half and half");
+  }
+  o.opacity = 100.f;
+  o.pos = kWmTiled;
+  ok = marked(o, x0, y0, x1, y1) && x0 < 60 && y0 < 60 && x1 > W - 60 && y1 > H - 60;
+  check(ok, "repeated mark reaches every side");
+  o.size = 100.f;
+  o.margin = 20.f;
+  o.pos = 8;
+  {
+    std::vector<uint8_t> px(3 * 7 * 3, 10);  // tiny and tall pictures must not break it
+    check(applyWatermark(px.data(), 3, 7, o, err) && applyWatermark(px.data(), 1, 21, o, err) && applyWatermark(px.data(), 21, 1, o, err),
+          "tiny pictures");
+  }
+  o.logo = dir + "\\gone.png";
+  check(!marked(o, x0, y0, x1, y1) && x1 < 0, "missing logo: refused, picture untouched");
+  o.kind = WM_TEXT;
+  o.text = "\xe0\xb8\xa0\xe0\xb8\xb2\xe0\xb8\x9e Studio";
+  o.size = 30.f;
+  o.margin = 2.f;
+  check(marked(o, x0, y0, x1, y1) && x1 >= W - 26 && y1 >= H - 26 && x1 - x0 > 230 && x1 - x0 <= 271, "Thai text mark in the corner");
+  // Settings survive a save, and rubbish in the file is made harmless.
+  o.text = "a=b \xc2\xa9";
+  o.color = 0x336699FF;
+  setWatermarkOptions(o);
+  WatermarkOptions r;
+  std::string t = watermarkSettings();
+  for (size_t p = 0; p < t.size();) {
+    size_t e = t.find('\n', p);
+    std::string line = t.substr(p, e - p);
+    size_t eq = line.find('=');
+    if (!setWatermarkSetting(line.substr(0, eq), line.substr(eq + 1), r)) r.text = "?";
+    p = e + 1;
+  }
+  check(r.on && r.text == o.text && r.color == o.color && r.logo == o.logo && r.size == o.size && r.pos == o.pos, "settings round-trip");
+  setWatermarkSetting("wmSize", "nan", r);
+  setWatermarkSetting("wmPos", "77", r);
+  setWatermarkSetting("wmKind", "-3", r);
+  setWatermarkOptions(r);
+  r = watermarkOptions();
+  check(r.size == 22.f && r.pos == 8 && r.kind == WM_TEXT && !setWatermarkSetting("lastDir", "x", r), "bad values fall back");
+  setWatermarkOptions(saved);
+}
+
+void testPhotoMeta(const std::string& dir) {
+  printf("camera information and colour profiles\n");
+  const MetaOptions saved = metaOptions();
+  std::string err;
+  // A photo with everything: EXIF, GPS, a maker note, keywords, a place name.
+  PhotoMeta src;
+  TiffMaker gps(400, 1);
+  gps.text(1, "N");
+  TiffMaker exif(200, 3);
+  exif.text(0x9003, "2026:12:20 06:30:15");
+  exif.text(0xA434, "Test Lens 70-200");
+  exif.tag(0x927C, 7, 60, std::vector<uint8_t>(60, 'x'));
+  TiffMaker main(8, 6);
+  main.text(0x010F, "TestCam");
+  main.tag(0x0112, 3, 1, {6, 0});
+  main.text(0x013B, "Someone");
+  main.number(0x8769, 200);
+  main.text(0x8298, "Owner");
+  main.number(0x8825, 400);
+  std::vector<uint8_t> t = tiffOf(main.done());
+  t.resize(200);
+  std::vector<uint8_t> e = exif.done();
+  t.insert(t.end(), e.begin(), e.end());
+  t.resize(400);
+  e = gps.done();
+  t.insert(t.end(), e.begin(), e.end());
+  parsePhotoMeta(t.data(), t.size(), src);
+  check(src.orientation == 6 && tagOf(src.ifd0, 0x010F) == "TestCam" && tagOf(src.exif, 0xA434) == "Test Lens 70-200" &&
+            src.gps.size() == 1 && src.artist == "Someone" && src.copyright == "Owner",
+        "EXIF of a photo is read");
+  check(tagOf(src.exif, 0x927C).empty(), "maker notes are left behind");
+  src.keywords = {"run", "\xE0\xB8\xA7\xE0\xB8\xB4\xE0\xB9\x88\xE0\xB8\x87 <&>"};
+  src.city = "Chiang Mai";
+  src.rating = 4;
+
+  // Written into a file and read back, for each choice.
+  std::vector<uint8_t> px(64 * 48 * 3, 120);
+  std::string from = dir + "\\meta_src.jpg", to = dir + "\\meta_out.jpg", png = dir + "\\meta_out.png";
+  auto fileWith = [&](const MetaOptions& o) {
+    std::vector<uint8_t> j, seg = jpegMetaSegments(src, o, 64, 48);
+    encodeJpegMem(px.data(), 64, 48, 90, j);
+    j.insert(j.begin() + 20, seg.begin(), seg.end());
+    return j;
+  };
+  MetaOptions all;
+  all.keep = META_ALL;
+  std::vector<uint8_t> j = fileWith(all);
+  writeBytes(from, j);
+  PhotoMeta m;
+  check(readPhotoMeta(from, m) && m.gps.size() == 1 && m.city == "Chiang Mai" && m.keywords == src.keywords && m.rating == 4 &&
+            m.orientation == 1 && tagOf(m.exif, 0x9003) == "2026:12:20 06:30:15",
+        "\"everything\" keeps place, keywords, date and rating");
+  setMetaOptions(MetaOptions());
+  bool w1 = writeImage(to, px.data(), 64, 48, false, 90, err, from), w2 = writeImage(png, px.data(), 64, 48, true, 90, err, from);
+  std::vector<unsigned char> raw;
+  readFileBytes(to, raw);
+  std::string bytes(raw.begin(), raw.end());
+  check(w1 && readPhotoMeta(to, m) && m.gps.empty() && m.city.empty() && bytes.find("Chiang") == std::string::npos &&
+            tagOf(m.exif, 0xA434) == "Test Lens 70-200" && m.keywords == src.keywords,
+        "by default an export keeps the camera details and drops the place");
+  check(w2 && readPhotoMeta(png, m) && m.gps.empty() && tagOf(m.ifd0, 0x010F) == "TestCam" && m.keywords == src.keywords,
+        "a PNG export carries the same");
+  MetaOptions own;
+  own.keep = META_CREDIT_ONLY;
+  own.artist = "\xE0\xB8\x9B\xE0\xB8\xB9\xE0\xB8\xA1\nA=<b>";
+  own.copyright = "(c) Me";
+  setMetaOptions(own);
+  check(writeImage(to, px.data(), 64, 48, false, 90, err, from) && readPhotoMeta(to, m) && m.exif.empty() &&
+            tagOf(m.ifd0, 0x010F).empty() && m.keywords.empty() && m.artist == own.artist && m.copyright == "(c) Me",
+        "\"credit only\" leaves just the names typed in");
+  setMetaOptions(MetaOptions());
+  ImageData img;
+  check(loadImage(to, 8192, img, err) && img.w == 64 && img.h == 48 && !img.recoloured, "the exported JPEG opens, already sRGB");
+  check(loadImage(png, 8192, img, err) && img.w == 64, "the exported PNG opens");
+  check(writeImage(to, px.data(), 64, 48, false, 90, err, dir + "\\gone.jpg") && readPhotoMeta(to, m) && m.ifd0.size() <= 3,
+        "a missing original costs the information, not the export");
+  check(writeImage(to, px.data(), 64, 48, false, 90, err), "pixels only still works");
+  readFileBytes(to, raw);
+  check(embeddedProfile(raw.data(), raw.size()).empty(), "and adds nothing");
+
+  // Canon CR3 keeps three small TIFFs in boxes.
+  TiffMaker cm(8, 1), ce(8, 1), cg(8, 1);
+  cm.text(0x010F, "Canon");
+  ce.text(0x9003, "2026:01:02 03:04:05");
+  cg.text(1, "S");
+  std::vector<uint8_t> uuid = {0x85, 0xC0, 0xB6, 0x87, 0x82, 0x0F, 0x11, 0xE0, 0x81, 0x11, 0xF4, 0xCE, 0x46, 0x2B, 0x6A, 0x48};
+  for (const auto& b : {box("CMT1", tiffOf(cm.done())), box("CMT2", tiffOf(ce.done())), box("CMT4", tiffOf(cg.done()))})
+    uuid.insert(uuid.end(), b.begin(), b.end());
+  std::vector<uint8_t> cr3 = box("ftyp", {'c', 'r', 'x', ' ', 0, 0, 0, 1, 'c', 'r', 'x', ' '});
+  std::vector<uint8_t> moov = box("moov", box("uuid", uuid));
+  cr3.insert(cr3.end(), moov.begin(), moov.end());
+  m = PhotoMeta();
+  parsePhotoMeta(cr3.data(), cr3.size(), m);
+  check(tagOf(m.ifd0, 0x010F) == "Canon" && tagOf(m.exif, 0x9003) == "2026:01:02 03:04:05" && m.gps.size() == 1, "CR3 information is found");
+
+  // Damaged copies of each: random bytes changed, cut short. No crash, no huge allocation.
+  uint32_t r = 12345;
+  auto rnd = [&r] { return r = r * 1664525u + 1013904223u, r >> 8; };
+  std::vector<unsigned char> pngBytes;
+  readFileBytes(png, pngBytes);
+  const std::vector<uint8_t>* kinds[] = {&t, &j, &cr3, &pngBytes, &srgbProfile()};
+  size_t most = 0;
+  for (int i = 0; i < 30000; i++) {
+    std::vector<uint8_t> b = *kinds[i % 5];
+    for (int k = 1 + (int)(rnd() % 8); k > 0; k--) b[rnd() % std::min<size_t>(b.size(), 3000)] = (rnd() & 3) ? (uint8_t)rnd() : 0xFF;
+    if (rnd() % 4 == 0) b.resize(rnd() % b.size());
+    b.shrink_to_fit();
+    PhotoMeta x;
+    parsePhotoMeta(b.data(), b.size(), x);
+    most = std::max(most, jpegMetaSegments(x, all, 10, 10).size() + pngMetaChunks(x, all, 10, 10).size());
+    if (i % 5 == 4) colorFixFromIcc(b.data(), b.size());
+    else if (i % 50 == 1) embeddedProfile(b.data(), b.size());
+  }
+  check(most < 400000, "30000 damaged files: read safely, and never written back oversized");
+  // An IFD that points at itself, and a count far beyond the file.
+  TiffMaker loop(8, 3);
+  loop.number(0x8769, 8);
+  loop.number(0x8825, 8);
+  loop.tag(0x010F, 2, 0xFFFFFFFFu, {8, 0, 0, 0});
+  std::vector<uint8_t> lt = tiffOf(loop.done());
+  m = PhotoMeta();
+  parsePhotoMeta(lt.data(), lt.size(), m);
+  check(tagOf(m.ifd0, 0x010F).empty(), "an EXIF block that points at itself ends");
+  PhotoMeta big;
+  for (unsigned k = 0; k < 200; k++) {
+    MetaTag g;
+    g.id = (uint16_t)(0x9300 + k);
+    g.type = 7;
+    g.count = 8000;
+    g.v.assign(8000, 'a');
+    big.exif.push_back(g);
+  }
+  std::vector<uint8_t> seg = jpegMetaSegments(big, all, 10, 10);
+  check(seg.size() > 4 && seg.size() < 70000 && seg[1] == 0xE1, "too much EXIF is trimmed to fit one segment");
+
+  // Colour.
+  const std::vector<uint8_t>& icc = srgbProfile();
+  check(icc.size() < 4000 && !colorFixFromIcc(icc.data(), icc.size()).active, "our sRGB profile changes no colour");
+  std::vector<uint8_t> c = {200, 60, 60, 128, 128, 128, 255, 255, 255, 0, 0, 0};
+  colorFixAdobeRgb().apply8(c);
+  check(c[0] > 215 && c[1] < 62 && std::abs(c[3] - 128) <= 1 && std::abs(c[4] - 128) <= 1 && c[6] == 255 && c[7] == 255 && c[8] == 255 && c[9] == 0,
+        "AdobeRGB becomes stronger in sRGB; greys, white and black stay");
+  check(!colorFixFromIcc(icc.data(), 100).active, "a cut-off profile is ignored");
+  // A camera's AdobeRGB JPEG has no profile, only a mark: the editor and the AI must see the same colours.
+  TiffMaker mk(8, 1), sub(100, 2), inter(200, 1);
+  mk.number(0x8769, 100);
+  sub.tag(0xA001, 3, 1, {0xFF, 0xFF});
+  sub.number(0xA005, 200);
+  inter.text(1, "R03");
+  std::vector<uint8_t> ad = tiffOf(mk.done());
+  for (const TiffMaker* part : {&sub, &inter}) {
+    ad.resize(part == &sub ? 100 : 200);
+    std::vector<uint8_t> d = part->done();
+    ad.insert(ad.end(), d.begin(), d.end());
+  }
+  std::vector<uint8_t> red(64 * 48 * 3), jr, app = {0xFF, 0xE1, 0, (uint8_t)(ad.size() + 8), 'E', 'x', 'i', 'f', 0, 0};
+  for (size_t i = 0; i < red.size(); i += 3) red[i] = 200, red[i + 1] = 60, red[i + 2] = 60;
+  app.insert(app.end(), ad.begin(), ad.end());
+  encodeJpegMem(red.data(), 64, 48, 95, jr);
+  jr.insert(jr.begin() + 2, app.begin(), app.end());
+  std::string ap = dir + "\\adobe.jpg";
+  writeBytes(ap, jr);
+  ai::SmallImage si;
+  bool both = loadImage(ap, 8192, img, err) && ai::decodeScaled(ap, 64, si, nullptr, err);
+  check(both && img.recoloured && img.px8[0] > 215 && std::abs((int)img.px8[0] - (int)si.rgb[0]) <= 2 &&
+            std::abs((int)img.px8[1] - (int)si.rgb[1]) <= 3,
+        "a camera's AdobeRGB JPEG is recognised, with the same colours in the editor and the AI");
+
+  // Formats Windows decodes.
+  TiffMaker tm(8, 9);
+  std::vector<uint8_t> sixteen(8 * 8 * 6);
+  for (size_t i = 0; i < sixteen.size(); i += 2) sixteen[i + 1] = 0x80;
+  auto shorts = [](std::initializer_list<int> v) {
+    std::vector<uint8_t> b;
+    for (int x : v) b.push_back((uint8_t)x), b.push_back((uint8_t)(x >> 8));
+    return b;
+  };
+  tm.tag(256, 3, 1, shorts({8}));
+  tm.tag(257, 3, 1, shorts({8}));
+  tm.tag(258, 3, 3, shorts({16, 16, 16}));
+  tm.tag(259, 3, 1, shorts({1}));
+  tm.tag(262, 3, 1, shorts({2}));
+  tm.number(273, 300);
+  tm.tag(277, 3, 1, shorts({3}));
+  tm.tag(278, 3, 1, shorts({8}));
+  tm.number(279, (uint32_t)sixteen.size());
+  std::vector<uint8_t> tif = tiffOf(tm.done());
+  tif.resize(300);
+  tif.insert(tif.end(), sixteen.begin(), sixteen.end());
+  std::string tp = dir + "\\deep.tif";
+  writeBytes(tp, tif);
+  check(loadImage(tp, 8192, img, err) && img.is16 && img.w == 8 && std::abs((int)img.px16[0] - 14060) < 200, "a 16-bit TIFF opens at full depth");
+  for (size_t cut : {(size_t)20, (size_t)150, tif.size() - 100}) {
+    std::vector<uint8_t> b(tif.begin(), tif.begin() + (std::ptrdiff_t)cut);
+    writeBytes(tp, b);
+    loadImage(tp, 8192, img, err);  // may show what is there; must not crash
+  }
+  std::vector<uint8_t> bomb = tif;
+  for (size_t at : {(size_t)10, (size_t)22}) bomb[at + 8] = 0x40, bomb[at + 9] = 0x9C;  // claims 40000 x 40000
+  writeBytes(tp, bomb);
+  check(!loadImage(tp, 8192, img, err) && img.px16.empty(), ("a TIFF claiming 1.6 gigapixels is refused: " + err).c_str());
+  std::vector<uint8_t> heic = box("ftyp", {'h', 'e', 'i', 'c', 0, 0, 0, 0, 'm', 'i', 'f', '1'});
+  heic.resize(200);
+  writeBytes(tp, heic);
+  err.clear();
+  check(!loadImage(tp, 8192, img, err) && !err.empty(), "a broken HEIC fails with a message");
+  setMetaOptions(saved);
+}
+
 }  // namespace
 
 int runSelfTest(const std::vector<std::string>& args) {
@@ -1005,6 +1489,10 @@ int runSelfTest(const std::vector<std::string>& args) {
   testPathRules(dir);
   testUpdater(dir);
   testRaw(dir);
+  testPhotoMeta(dir);
+  testCopySettings();
+  testRunners();
+  testWatermark(dir);
   testFontSamples(dir);
   {
     int idle = 0, bot = 0;

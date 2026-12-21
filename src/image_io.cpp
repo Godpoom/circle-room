@@ -6,6 +6,9 @@
 #include <cstring>
 #include <new>
 
+#include "ai/wic_decode.h"
+#include "color_profile.h"
+#include "photo_meta.h"
 #include "platform_win.h"
 #include "raw_decode.h"
 
@@ -21,43 +24,6 @@
 
 // Set once before main(): exports and thumbnails are written from several threads.
 [[maybe_unused]] static const int g_pngLevel = (stbi_write_png_compression_level = 6);
-
-// Reads the EXIF orientation tag (0x0112) from a JPEG's APP1 segment.
-static int exifOrientation(const uint8_t* d, size_t n) {
-  if (n < 4 || d[0] != 0xFF || d[1] != 0xD8) return 1;
-  size_t i = 2;
-  while (i + 4 <= n) {
-    if (d[i] != 0xFF) return 1;
-    uint8_t marker = d[i + 1];
-    if (marker == 0xD9 || marker == 0xDA) break;
-    size_t len = ((size_t)d[i + 2] << 8) | d[i + 3];
-    if (len < 2 || i + 2 + len > n) return 1;
-    if (marker == 0xE1 && len >= 16 && std::memcmp(d + i + 4, "Exif\0\0", 6) == 0) {
-      const uint8_t* t = d + i + 10;
-      size_t tn = len - 8;
-      bool le = t[0] == 'I';
-      auto r16 = [&](size_t o) -> unsigned { return le ? (t[o] | (t[o + 1] << 8)) : ((t[o] << 8) | t[o + 1]); };
-      auto r32 = [&](size_t o) -> size_t {
-        return le ? ((size_t)t[o] | ((size_t)t[o + 1] << 8) | ((size_t)t[o + 2] << 16) | ((size_t)t[o + 3] << 24))
-                  : (((size_t)t[o] << 24) | ((size_t)t[o + 1] << 16) | ((size_t)t[o + 2] << 8) | (size_t)t[o + 3]);
-      };
-      size_t ifd = r32(4);
-      if (ifd + 2 > tn) return 1;
-      unsigned count = r16(ifd);
-      for (unsigned k = 0; k < count; k++) {
-        size_t e = ifd + 2 + k * 12;
-        if (e + 12 > tn) break;
-        if (r16(e) == 0x0112) {
-          unsigned v = r16(e + 8);
-          return (v >= 1 && v <= 8) ? (int)v : 1;
-        }
-      }
-      return 1;
-    }
-    i += 2 + len;
-  }
-  return 1;
-}
 
 // Photos larger than this are refused before any pixel buffer is allocated (a small file can
 // claim a huge size; 500 MP is far beyond any camera, panoramas included).
@@ -109,6 +75,18 @@ static void halve(std::vector<T>& px, int& w, int& h) {
   h = nh;
 }
 
+// Linear 16-bit sRGB, on the CPU so GPU mipmaps are filtered in linear light.
+static void linearize16(std::vector<uint16_t>& px, const ColorFix& fix) {
+  if (fix.active) return fix.apply16(px);
+  std::vector<uint16_t> lut(65536);
+  for (int i = 0; i < 65536; i++) {
+    double c = i / 65535.0;
+    double l = c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+    lut[i] = (uint16_t)std::lround(l * 65535.0);
+  }
+  for (uint16_t& v : px) v = lut[v];
+}
+
 static bool loadImageImpl(const std::string& path, int maxDim, ImageData& out, std::string& err) {
   if (isRawFile(path)) return loadRawImage(path, maxDim, out, err);  // camera RAW through LibRaw
   unsigned long long fsize = 0;
@@ -119,22 +97,38 @@ static bool loadImageImpl(const std::string& path, int maxDim, ImageData& out, s
   if (!checkImage(file.data(), file.size(), kMaxPixels, err)) return false;
   maxDim = std::max(1, maxDim);
   out = ImageData();
-  out.orientation = exifOrientation(file.data(), file.size());
+  PhotoMeta meta;
+  parsePhotoMeta(file.data(), file.size(), meta);
+  out.orientation = meta.orientation;
+  std::vector<uint8_t> icc = embeddedProfile(file.data(), file.size());
+  ColorFix fix = !icc.empty() ? colorFixFromIcc(icc.data(), icc.size()) : meta.adobeRgb ? colorFixAdobeRgb() : ColorFix();
   int w = 0, h = 0, n = 0;
+  if (isWicImage(file.data(), file.size())) {  // TIFF, WebP, HEIC, AVIF, JPEG XR: Windows decodes them
+    std::vector<uint8_t> wicIcc;
+    if (!loadWicImage(file, kMaxPixels, out, wicIcc, err)) return false;
+    std::vector<unsigned char>().swap(file);
+    if (icc.empty() && !wicIcc.empty()) fix = colorFixFromIcc(wicIcc.data(), wicIcc.size());
+    w = out.w;
+    h = out.h;
+    if (out.is16) {
+      linearize16(out.px16, fix);
+      while (w > maxDim || h > maxDim) halve(out.px16, w, h);
+    } else {
+      if (fix.active) fix.apply8(out.px8);
+      while (w > maxDim || h > maxDim) halve(out.px8, w, h);
+    }
+    out.recoloured = fix.active;
+    out.w = w;
+    out.h = h;
+    return true;
+  }
   if (stbi_is_16_bit_from_memory(file.data(), (int)file.size())) {
     stbi_us* p = stbi_load_16_from_memory(file.data(), (int)file.size(), &w, &h, &n, 3);
     if (!p) { err = stbi_failure_reason(); return false; }
     std::vector<unsigned char>().swap(file);
-    // Linearize on the CPU so GPU mipmaps are filtered in linear light.
-    std::vector<uint16_t> lut(65536);
-    for (int i = 0; i < 65536; i++) {
-      double c = i / 65535.0;
-      double l = c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
-      lut[i] = (uint16_t)std::lround(l * 65535.0);
-    }
-    out.px16.resize((size_t)w * h * 3);
-    for (size_t i = 0; i < out.px16.size(); i++) out.px16[i] = lut[p[i]];
+    out.px16.assign(p, p + (size_t)w * h * 3);
     stbi_image_free(p);
+    linearize16(out.px16, fix);
     out.is16 = true;
     while (w > maxDim || h > maxDim) halve(out.px16, w, h);
   } else {
@@ -143,8 +137,10 @@ static bool loadImageImpl(const std::string& path, int maxDim, ImageData& out, s
     std::vector<unsigned char>().swap(file);
     out.px8.assign(p, p + (size_t)w * h * 3);
     stbi_image_free(p);
+    if (fix.active) fix.apply8(out.px8);
     while (w > maxDim || h > maxDim) halve(out.px8, w, h);
   }
+  out.recoloured = fix.active;
   out.w = w;
   out.h = h;
   return true;
@@ -162,6 +158,24 @@ bool loadImage(const std::string& path, int maxDim, ImageData& out, std::string&
 
 static void writeToFile(void* ctx, void* data, int size) { fwrite(data, 1, (size_t)size, (FILE*)ctx); }
 
+// Puts extra bytes (the photo's information) at a fixed place in the encoder's output.
+struct InsertingFile {
+  FILE* f;
+  size_t at;  // offset in the encoded file
+  std::vector<uint8_t> extra;
+  size_t pos = 0;
+};
+static void writeInserting(void* ctx, void* data, int size) {
+  auto* s = (InsertingFile*)ctx;
+  size_t n = (size_t)size, before = s->pos <= s->at && s->pos + n > s->at ? s->at - s->pos : n;
+  fwrite(data, 1, before, s->f);
+  if (before < n) {
+    fwrite(s->extra.data(), 1, s->extra.size(), s->f);
+    fwrite((const char*)data + before, 1, n - before, s->f);
+  }
+  s->pos += n;
+}
+
 // Images are encoded into "<name>.part" and renamed when complete, so a failed export never
 // leaves a broken file behind or destroys the one it was replacing.
 static bool finishPart(const std::string& part, const std::string& path, bool ok, std::string& err) {
@@ -171,15 +185,28 @@ static bool finishPart(const std::string& part, const std::string& path, bool ok
   return false;
 }
 
-bool writeImage(const std::string& path, const uint8_t* rgb, int w, int h, bool png, int quality, std::string& err) {
+bool writeImage(const std::string& path, const uint8_t* rgb, int w, int h, bool png, int quality, std::string& err,
+                const std::string& photo) {
   if (!writableSize(w, h, 3, png)) { err = png ? "too large for PNG here; export smaller" : "JPEG allows up to 65535 px per side"; return false; }
+  InsertingFile out{nullptr, png ? 33u : 20u, {}};  // after PNG's IHDR, after JPEG's JFIF header
+  if (!photo.empty()) {
+    PhotoMeta meta;
+    readPhotoMeta(photo, meta);  // a missing original costs the information, not the export
+    try {
+      MetaOptions o = metaOptions();
+      out.extra = png ? pngMetaChunks(meta, o, w, h) : jpegMetaSegments(meta, o, w, h);
+    } catch (const std::bad_alloc&) {
+      out.extra.clear();
+    }
+  }
   std::string part = path + ".part";
   FILE* f = ufopen(part, "wb");
   if (!f) { err = "cannot create file"; return false; }
+  out.f = f;
   int ok = 0;
   try {
-    ok = png ? stbi_write_png_to_func(writeToFile, f, w, h, 3, rgb, w * 3)
-             : stbi_write_jpg_to_func(writeToFile, f, w, h, 3, rgb, quality);
+    ok = png ? stbi_write_png_to_func(writeInserting, &out, w, h, 3, rgb, w * 3)
+             : stbi_write_jpg_to_func(writeInserting, &out, w, h, 3, rgb, quality);
   } catch (const std::bad_alloc&) {
     err = "not enough memory";
   }

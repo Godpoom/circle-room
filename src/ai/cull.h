@@ -34,7 +34,8 @@ class Analyzer {
  public:
   ~Analyzer();
   // Folder mode reuses and updates the folder cache; file mode (references) does not.
-  void startFolder(const std::string& folder, bool preferGpu);
+  // people: photos analysed before people were looked for are analysed again (groupRunners needs them).
+  void startFolder(const std::string& folder, bool preferGpu, bool people = false);
   void startFiles(const std::vector<std::string>& files, bool preferGpu);
   bool running() const { return running_; }
   float progress() const;
@@ -51,6 +52,7 @@ class Analyzer {
   void run(bool preferGpu);
   void runGuarded(bool preferGpu);
   std::string folder_;
+  bool people_ = false;
   std::vector<std::string> files_;
   std::vector<PhotoInfo> results_;
   std::thread th_;
@@ -72,6 +74,8 @@ struct RankSettings {
   bool refMode = false;
   float alpha = 50;  // 100 = quality only, 0 = similarity only
   bool dedupe = true;
+  int keep = 1;         // photos kept of each group
+  bool sports = false;  // judge the main runner: sharp face over sharp picture, squinting costs little
 };
 
 struct RankEntry {

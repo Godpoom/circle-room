@@ -205,3 +205,23 @@ bool loadRawPreview(const std::string& path, int minEdge, RawPreview& out, std::
   out.rgb.assign(img.p->data, img.p->data + (size_t)out.w * out.h * 3);
   return true;
 }
+
+bool rawFacts(const uint8_t* d, size_t n, RawFacts& out) {
+  out = RawFacts();
+  std::unique_ptr<LibRaw> lr(new LibRaw(0));
+  if (!d || n == 0 || lr->open_buffer(d, n) != LIBRAW_SUCCESS) return false;
+  auto text = [](const char* s, size_t cap) { return std::string(s, strnlen(s, cap)); };
+  const libraw_data_t& i = lr->imgdata;
+  out.make = text(i.idata.make, sizeof(i.idata.make));
+  out.model = text(i.idata.model, sizeof(i.idata.model));
+  out.lens = text(i.lens.Lens, sizeof(i.lens.Lens));
+  if (out.lens.empty()) out.lens = text(i.lens.makernotes.Lens, sizeof(i.lens.makernotes.Lens));
+  out.artist = text(i.other.artist, sizeof(i.other.artist));
+  auto num = [](float v) { return std::isfinite(v) && v > 0 ? (double)v : 0.0; };
+  out.iso = num(i.other.iso_speed);
+  out.shutter = num(i.other.shutter);
+  out.aperture = num(i.other.aperture);
+  out.focal = num(i.other.focal_len);
+  out.shotTime = (int64_t)i.other.timestamp;
+  return true;
+}

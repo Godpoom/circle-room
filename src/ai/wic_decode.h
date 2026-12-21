@@ -5,6 +5,16 @@
 #include <string>
 #include <vector>
 
+struct ImageData;
+
+// Formats the built-in decoder does not read but Windows does (by content, not by name): TIFF,
+// WebP, HEIC/HEIF, AVIF, JPEG XR. Some need a codec from the Microsoft Store.
+bool isWicImage(const uint8_t* d, size_t n);
+// Full size. 8-bit files give out.px8; deeper ones out.px16, still encoded as in the file.
+// icc: the profile Windows found, if any.
+bool loadWicImage(const std::vector<unsigned char>& file, uint64_t maxPixels, ImageData& out, std::vector<uint8_t>& icc,
+                  std::string& err);
+
 namespace ai {
 
 struct SmallImage {

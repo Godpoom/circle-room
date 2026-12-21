@@ -1356,7 +1356,7 @@ std::vector<Tool> tools() {
                  std::vector<uint8_t> rgb((size_t)w * h * 3);
                  S.R.exportBegin(S.p, w, h);
                  while (!S.R.exportStep(rgb.data())) {}
-                 if (!writeImage(out, rgb.data(), w, h, png, (int)std::clamp(a.num("quality", 92), 1.0, 100.0), err))
+                 if (!writeImage(out, rgb.data(), w, h, png, (int)std::clamp(a.num("quality", 92), 1.0, 100.0), err, S.path))
                    return fail("Write failed: " + err);
                  Result r;
                  r.text = "Saved " + out + " (" + std::to_string(w) + "x" + std::to_string(h) + ").";
@@ -1364,13 +1364,13 @@ std::vector<Tool> tools() {
                }});
 
   // ---- folders
-  auto analyse = [](const std::string& folder, std::vector<ai::PhotoInfo>& photos, std::string& err) {
+  auto analyse = [](const std::string& folder, std::vector<ai::PhotoInfo>& photos, std::string& err, bool people = false) {
     if (!isDirectory(folder)) {
       err = "Not a folder: " + folder;
       return false;
     }
     ai::Analyzer an;
-    an.startFolder(folder, true);
+    an.startFolder(folder, true, people);
     an.wait();
     an.poll();
     photos = an.takeResults();
@@ -1405,16 +1405,21 @@ std::vector<Tool> tools() {
                  prop(s, "folder", "string", "Absolute folder path");
                  prop(s, "top", "number", "How many to return (default 12, max 60)");
                  prop(s, "best_of_bursts", "boolean", "Keep only the best of near-duplicates (default true)");
+                 prop(s, "sports", "boolean", "Races and sports: keeps different runners apart (by clothes, time and size) so that "
+                                              "nobody is dropped as a near-duplicate of someone else (default false)");
+                 prop(s, "keep", "number", "How many photos to keep of each burst (default 1, max 5)");
                  required(s, {"folder"});
                  return s;
                },
                [analyse, sheet](Session&, const Json& a) {
                  std::string folder = a.str("folder"), err;
                  std::vector<ai::PhotoInfo> photos;
-                 if (!analyse(folder, photos, err)) return fail(err);
                  ai::RankSettings rs;
+                 rs.sports = a.flag("sports", false);
+                 rs.keep = (int)std::clamp(a.num("keep", 1), 1.0, 5.0);
+                 if (!analyse(folder, photos, err, rs.sports)) return fail(err);
                  rs.dedupe = a.flag("best_of_bursts", true);
-                 auto groups = ai::groupDuplicates(photos);
+                 auto groups = rs.sports ? ai::groupRunners(photos) : ai::groupDuplicates(photos);
                  auto ranked = ai::rankPhotos(photos, groups, {}, rs);
                  int top = (int)std::clamp(a.num("top", 12), 1.0, 60.0);
                  Result r;
@@ -1541,7 +1546,7 @@ std::vector<Tool> tools() {
                      int w, h;
                      std::string e2;
                      if (loadImage(path, S.aiR.maxTextureSize(), img, e2) && renderEdited(S.aiR, path, out, sc, img, rgb, w, h, e2) &&
-                         writeImage(freePath(outDir, fileStem(path), ".jpg"), rgb.data(), w, h, false, 92, e2))
+                         writeImage(freePath(outDir, fileStem(path), ".jpg"), rgb.data(), w, h, false, 92, e2, path))
                        exported++;
                      else
                        failed++;

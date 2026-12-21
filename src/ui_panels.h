@@ -65,6 +65,7 @@ bool uiPrimaryButton(const char* label, ImVec2 size = ImVec2(-FLT_MIN, 0));
 // Segmented control; returns the clicked index or -1.
 int uiSegmented(const char* id, const char* const* labels, int n, int sel, bool fill = true);
 void uiHint(const char* text);
+void uiMetaOptions(float s);  // what exported files say about the photo (shared by every export dialog)
 void uiHistogram(const unsigned hist[4][256], float scale, float w, float h, bool overlay);
 bool uiPill(const char* label, bool selected, ImU32 textCol = 0);
 

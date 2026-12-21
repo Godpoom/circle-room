@@ -21,10 +21,12 @@
 struct CullHost {
   void* hwnd = nullptr;
   float scale = 1.f;
-  std::function<void(const std::string&)> openInEditor;
+  // list: the photos shown on this screen, for the editor's previous / next
+  std::function<void(const std::string& path, std::vector<std::string> list)> openInEditor;
   std::function<void(const std::string&)> toast;
   std::function<Renderer*()> aiRenderer;  // small, lazily created renderer for style matching
   std::function<void(std::vector<std::string>)> autoEdit;  // opens "auto edit many photos" for these
+  std::function<void(std::vector<std::string>)> exportMany;  // opens "export many photos" for these
   std::function<void(const std::string&)> edited;  // this photo's sidecar was rewritten (it may be open in the editor)
 };
 
@@ -72,8 +74,18 @@ const char* sceneName(int scene);
 std::string freePath(const std::string& dir, const std::string& stem, const std::string& ext);
 // Full-size render of an edited photo exactly as the editor exports it (regions, highlight
 // rebuild, magic-eraser patches, photo layers). img is uploaded and released; rgb gets w*h*3.
+// longEdge > 0 makes the picture smaller. pre: what prepareEdited found on a worker thread, so the
+// UI thread does not wait for the AI here.
+struct EditAssets {
+  bool done = false;
+  std::vector<uint8_t> mask;  // region masks
+  int mw = 0, mh = 0;
+  ai::Recovery rec;
+};
+void prepareEdited(const std::string& path, const EditParams& p, EditAssets& out);
 bool renderEdited(Renderer& R, const std::string& path, const EditParams& p, const std::string& sidecar,
-                  ImageData& img, std::vector<uint8_t>& rgb, int& w, int& h, std::string& err);
+                  ImageData& img, std::vector<uint8_t>& rgb, int& w, int& h, std::string& err, int longEdge = 0,
+                  const EditAssets* pre = nullptr);
 
 class CullView {
  public:
@@ -87,6 +99,8 @@ class CullView {
   bool saving() const { return save_.active || batchActive_; }
   void onDrop(const std::vector<std::string>& paths);
   void shutdown();
+  void setSports(bool on);  // runners are kept apart, each one keeps a photo
+  bool analysing() const { return an_.running(); }
 
  private:
   struct Thumb {
@@ -104,6 +118,7 @@ class CullView {
   void startSearch(const std::string& q);
   void applySearch();
   int shownCount() const;
+  std::vector<std::string> shownPaths() const;  // in the order on screen, without the ones left out
   // Saving the picks: the shown top N minus the photos the user left out.
   std::vector<int> picks() const;
   void drawSaveBar(CullHost& h);
@@ -116,7 +131,7 @@ class CullView {
     std::vector<int> items;
     size_t pos = 0;
     int done = 0, failed = 0, stage = 0;  // 0 next photo, 1 decoding, 3 encoding
-    std::string dst, out, sidecar, err;
+    std::string dst, out, photo, sidecar, err;
     EditParams params;
     ImageData img;
     std::vector<uint8_t> rgb;

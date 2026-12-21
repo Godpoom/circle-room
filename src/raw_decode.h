@@ -23,3 +23,11 @@ struct RawPreview {
   std::vector<uint8_t> rgb;
 };
 bool loadRawPreview(const std::string& path, int minEdge, RawPreview& out, std::string& err);
+
+// What the camera recorded about the shot, without decoding any pixels.
+struct RawFacts {
+  std::string make, model, lens, artist;
+  double iso = 0, shutter = 0, aperture = 0, focal = 0;  // 0 = unknown
+  int64_t shotTime = 0;
+};
+bool rawFacts(const uint8_t* d, size_t n, RawFacts& out);

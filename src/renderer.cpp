@@ -398,6 +398,7 @@ bool Renderer::upload(ImageData& img, std::string& err) {
   srcW_ = img.w;
   srcH_ = img.h;
   orient_ = img.orientation;
+  recoloured_ = img.recoloured;
   src16_ = img.is16;
   if (compTex_) glDeleteTextures(1, &compTex_);  // the composite follows the new source's size
   glDeleteTextures(2, compPing_);

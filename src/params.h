@@ -91,6 +91,11 @@ void copyGeometry(EditParams& dst, const EditParams& src);
 void resetGeometry(EditParams& p);
 void copyLayers(EditParams& dst, const EditParams& src);
 bool anyLayer(const EditParams& p);
+// Copy / paste of settings between photos, in the groups the tool pages use. Photo layers, magic
+// eraser and highlight rebuild belong to one photo and are never pasted.
+enum : unsigned { COPY_LIGHT = 1, COPY_COLOR = 2, COPY_DETAIL = 4, COPY_EFFECTS = 8, COPY_LOCAL = 16, COPY_CROP = 32,
+                  COPY_DEFAULT = COPY_LIGHT | COPY_COLOR | COPY_DETAIL | COPY_EFFECTS, COPY_ALL = 63 };
+void copySettings(EditParams& dst, const EditParams& src, unsigned groups);
 bool anyImageLayer(const EditParams& p);  // enabled and not hidden
 bool sameImageLayers(const EditParams& a, const EditParams& b);
 // Forces every value finite and into a usable range (applied to everything read from disk).

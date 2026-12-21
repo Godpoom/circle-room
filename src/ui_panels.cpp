@@ -1,5 +1,7 @@
 #include "ui_panels.h"
 
+#include "photo_meta.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -674,4 +676,34 @@ bool tourGet(int id, ImVec2& a, ImVec2& b) {
   if (id < 0 || id >= TR_COUNT || !g_tourHas[id]) return false;
   a = g_tourA[id], b = g_tourB[id];
   return true;
+}
+
+void uiMetaOptions(float s) {
+  MetaOptions o = metaOptions();
+  bool changed = false;
+  ImGui::PushStyleColor(ImGuiCol_Text, pal::kMuted);
+  ImGui::TextUnformatted(tr(T_MetaTitle));
+  ImGui::PopStyleColor();
+  const char* items[META_KEEP_COUNT] = {tr(T_MetaNoPlace), tr(T_MetaAll), tr(T_MetaCredit)};
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  changed |= ImGui::Combo("##metakeep", &o.keep, items, META_KEEP_COUNT);
+  auto field = [&](const char* id, const char* label, std::string& v) {
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%s", v.c_str());
+    float x = ImGui::GetCursorPosX();
+    ImGui::AlignTextToFramePadding();
+    ImGui::PushStyleColor(ImGuiCol_Text, pal::kMuted);
+    ImGui::TextUnformatted(label);
+    ImGui::PopStyleColor();
+    ImGui::SameLine(x + 100 * s);
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::InputText(id, buf, sizeof(buf))) {
+      v = buf;
+      changed = true;
+    }
+  };
+  field("##metaartist", tr(T_MetaArtist), o.artist);
+  field("##metacopy", tr(T_MetaCopyright), o.copyright);
+  uiHint(tr(T_MetaHint));
+  if (changed) setMetaOptions(o);
 }

@@ -1,4 +1,4 @@
-// Per-folder analysis cache: ".photoeditor_ai" (scores, embeddings, tone) and
+// Per-folder analysis cache: ".photoeditor_ai" (scores, embeddings, tone, clothes colours) and
 // ".photoeditor_thumbs" (256 px JPEG thumbnails, read on demand by offset).
 #pragma once
 #include <cstdint>
@@ -7,6 +7,7 @@
 
 #include "ai/clip_model.h"
 #include "ai/features.h"
+#include "ai/people.h"
 
 namespace ai {
 
@@ -26,10 +27,21 @@ struct PhotoInfo {
   ToneSig tone = {};
   uint64_t thumbOff = 0;
   uint32_t thumbLen = 0;
+  int persons = -1;  // people who are the subject; -1 = analysed before this was looked for
+  std::vector<Person> people;
 };
 
-bool loadCache(const std::string& folder, std::vector<PhotoInfo>& out);
-bool saveCache(const std::string& folder, const std::vector<PhotoInfo>& items);
+// The file is a list of records, newest last. A photo analysed again is added again and the newer
+// record counts, so an analysis only ever adds to the file (appendCache) instead of writing all of
+// it over and over. records: how many the file holds, clean: it can be added to as it is.
+struct CacheState {
+  size_t records = 0;
+  bool clean = false;
+};
+bool loadCache(const std::string& folder, std::vector<PhotoInfo>& out, CacheState* state = nullptr);
+bool saveCache(const std::string& folder, const std::vector<PhotoInfo>& items);  // writes the whole file
+// Adds items[from..] to the end; starts the file when there is none.
+bool appendCache(const std::string& folder, const std::vector<PhotoInfo>& items, size_t from);
 
 class ThumbStore {
  public:

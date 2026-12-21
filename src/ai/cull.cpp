@@ -7,6 +7,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <tuple>
 
 #include "image_io.h"
 #include "platform_win.h"
@@ -59,6 +60,7 @@ static void modelStage(std::vector<Prepared*>& batch, AnalyzeModels& m) {
     std::vector<Face> faces;
     std::string err;
     if (!m.face.detect(p.img, faces, err)) continue;
+    describePeople(p.img, faces, p.out.people, p.out.persons);
     float area = (float)p.img.w * p.img.h;
     std::sort(faces.begin(), faces.end(), [](const Face& a, const Face& b) { return a.w * a.h > b.w * b.h; });
     int kept = 0;
@@ -119,9 +121,10 @@ void Analyzer::wait() {
   if (th_.joinable()) th_.join();
 }
 
-void Analyzer::startFolder(const std::string& folder, bool preferGpu) {
+void Analyzer::startFolder(const std::string& folder, bool preferGpu, bool people) {
   if (running_) return;
   wait();
+  people_ = people;
   folder_ = folder;
   files_ = listImages(folder);
   cancel_ = false;
@@ -180,27 +183,38 @@ void Analyzer::run(bool preferGpu) {
   bool folderMode = !folder_.empty();
   // Reuse cached entries whose file is unchanged.
   std::map<std::string, PhotoInfo> cached;
+  CacheState disk;
   if (folderMode) {
     std::vector<PhotoInfo> old;
-    loadCache(folder_, old);
+    loadCache(folder_, old, &disk);
     for (auto& p : old) cached[fileName(p.path)] = std::move(p);
   }
   std::vector<std::string> todo;
   std::vector<std::pair<unsigned long long, long long>> todoInfo;
+  std::vector<std::pair<uint64_t, uint32_t>> todoThumb;  // already stored, when the photo itself has not changed
   for (const std::string& f : files_) {
     unsigned long long size = 0;
     long long mtime = 0;
     if (!fileInfo(f, size, mtime)) continue;
     auto it = cached.find(fileName(f));
-    if (it != cached.end() && it->second.size == size && it->second.mtime == mtime && it->second.hasAi) {
+    if (it != cached.end() && it->second.size == size && it->second.mtime == mtime && it->second.hasAi &&
+        (!people_ || it->second.persons >= 0)) {
       it->second.path = f;
       results_.push_back(std::move(it->second));
       continue;
     }
+    bool same = it != cached.end() && it->second.size == size && it->second.mtime == mtime;
+    todoThumb.push_back(same ? std::make_pair(it->second.thumbOff, it->second.thumbLen) : std::make_pair((uint64_t)0, (uint32_t)0));
     todo.push_back(f);
     todoInfo.push_back({size, mtime});
   }
   total_ = (int)todo.size();
+  // From here on the cache file only grows. First make it fit to grow: none, an old or a damaged one is
+  // written once, and so is one that is mostly records of photos that are gone or were analysed again.
+  size_t written = results_.size();
+  bool canAdd = disk.clean;
+  if (folderMode && !todo.empty() && (!canAdd || disk.records > results_.size() + std::max<size_t>(500, results_.size() / 2)))
+    canAdd = saveCache(folder_, results_);
 
   AnalyzeModels models;
   if (!todo.empty()) {
@@ -244,7 +258,6 @@ void Analyzer::run(bool preferGpu) {
   }
   if (todo.empty()) producersLeft = 0;
 
-  int sinceSave = 0;
   for (;;) {
     std::vector<Prepared*> batch;
     {
@@ -267,20 +280,21 @@ void Analyzer::run(bool preferGpu) {
         o.w = p->info.origW;
         o.h = p->info.origH;
         o.shot = p->info.shotTime;
-        if (folderMode) thumbs.append(p->thumb, o.thumbOff, o.thumbLen);
+        std::tie(o.thumbOff, o.thumbLen) = todoThumb[p->idx];
+        if (folderMode && !o.thumbLen) thumbs.append(p->thumb, o.thumbOff, o.thumbLen);
         results_.push_back(std::move(o));
       }
       delete p;
       done_++;
     }
-    if (folderMode && (sinceSave += (int)batch.size()) >= 200) {  // resumable if interrupted
-      saveCache(folder_, results_);
-      sinceSave = 0;
+    if (folderMode && canAdd && results_.size() - written >= 64) {  // resumable if interrupted
+      canAdd = appendCache(folder_, results_, written);
+      written = results_.size();
     }
   }
   for (auto& t : pool) t.join();
   thumbs.close();
-  if (folderMode && total_ > 0) saveCache(folder_, results_);
+  if (folderMode && total_ > 0 && !(canAdd && appendCache(folder_, results_, written))) saveCache(folder_, results_);
   models.clip.release();
   models.face.release();
   ortUnload();
@@ -372,7 +386,8 @@ std::vector<RankEntry> rankPhotos(const std::vector<PhotoInfo>& photos, const st
   std::vector<float> sharpRaw(n);
   for (size_t i = 0; i < n; i++) {
     const PhotoInfo& p = photos[i];
-    sharpRaw[i] = p.faces > 0 && p.faceArea > 0.01f ? 0.4f * p.feat.sharp + 0.6f * p.faceSharp : p.feat.sharp;
+    if (s.sports && !p.people.empty()) sharpRaw[i] = 0.25f * p.feat.sharp + 0.75f * p.people[0].sharp;  // the runner, not the trees
+    else sharpRaw[i] = p.faces > 0 && p.faceArea > 0.01f ? 0.4f * p.feat.sharp + 0.6f * p.faceSharp : p.feat.sharp;
   }
   std::vector<float> sharpPct = percentiles(sharpRaw);
   bool useRefs = s.refMode && !refs.empty();
@@ -404,7 +419,7 @@ std::vector<RankEntry> rankPhotos(const std::vector<PhotoInfo>& photos, const st
     // Technical faults hurt more than CLIP's aesthetic score notices: scale the whole score.
     quality *= 0.55f + 0.45f * smooth01(0.1f, 0.6f, sharp);
     quality *= 1.f - 0.45f * smooth01(0.06f, 0.3f, f.clipHi) - 0.3f * smooth01(0.2f, 0.5f, f.clipLo);
-    if (eyesClosed) quality *= 0.75f;
+    if (eyesClosed) quality *= s.sports ? 0.92f : 0.75f;  // runners squint, and wear sunglasses
     float fin = quality;
     if (useRefs) {
       std::vector<float> cs, td;
@@ -441,20 +456,22 @@ std::vector<RankEntry> rankPhotos(const std::vector<PhotoInfo>& photos, const st
     if (useRefs && e.sim > 0.7f) r |= R_LIKE_REF;
     e.reasons = r;
   }
-  // Groups: best member represents the group.
-  std::map<int, int> best, size;
+  // Groups: the best members (one, or as many as asked for) represent the group.
+  std::map<int, std::vector<int>> members;
   for (size_t i = 0; i < n; i++) {
-    int g = groups.empty() ? (int)i : groups[i];
-    all[i].group = g;
-    size[g]++;
-    auto it = best.find(g);
-    if (it == best.end() || all[i].score > all[it->second].score) best[g] = (int)i;
+    all[i].group = groups.empty() ? (int)i : groups[i];
+    members[all[i].group].push_back((int)i);
+  }
+  for (auto& [g, m] : members) {
+    std::stable_sort(m.begin(), m.end(), [&](int a, int b) { return all[a].score > all[b].score; });
+    for (size_t k = 0; k < m.size(); k++) {
+      all[m[k]].groupSize = (int)m.size();
+      all[m[k]].groupBest = (int)k < std::max(1, s.keep);
+    }
   }
   std::vector<RankEntry> out;
   for (size_t i = 0; i < n; i++) {
     RankEntry& e = all[i];
-    e.groupSize = size[e.group];
-    e.groupBest = best[e.group] == (int)i;
     if (!e.groupBest) e.reasons |= R_DUPLICATE;
     if (!s.dedupe || e.groupBest) out.push_back(e);
   }

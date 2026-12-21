@@ -379,7 +379,7 @@ bool copyFileU(const std::string& from, const std::string& to) {
 
 std::vector<std::string> openImagesDialog(void* hwnd, const std::string& initialDir) {
   std::vector<std::string> out;
-  std::vector<wchar_t> buf(1 << 16, 0);
+  std::vector<wchar_t> buf(1 << 20, 0);  // thousands of names from one folder
   std::wstring dir = utf8ToWide(initialDir);
   OPENFILENAMEW ofn = {};
   ofn.lStructSize = sizeof(ofn);

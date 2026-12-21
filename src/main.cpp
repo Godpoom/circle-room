@@ -29,6 +29,7 @@
 #include "heal.h"
 #include "layers.h"
 #include "params.h"
+#include "photo_meta.h"
 #include "platform_win.h"
 #include "renderer.h"
 #include "mcp_server.h"
@@ -40,9 +41,11 @@
 #include "layer_content.h"
 #include "ui_agent.h"
 #include "ui_batch.h"
+#include "ui_export.h"
 #include "ui_update.h"
 #include "updater.h"
 #include "version.h"
+#include "watermark.h"
 #include "ui_cull.h"
 #include "ui_icons.h"
 #include "ui_panels.h"
@@ -70,6 +73,7 @@ struct Settings {
   bool updAuto = true;      // check GitHub for a new version at start
   long long updLast = 0;    // when we last checked (unix seconds)
   std::string updSkip;      // version the user chose to skip
+  unsigned pasteGroups = COPY_DEFAULT;
 };
 
 static std::string settingsPath() { return exeDir() + "\\settings.ini"; }
@@ -78,6 +82,8 @@ static std::string presetsDir() { return exeDir() + "\\presets"; }
 static void loadSettings(Settings& s) {
   std::string t;
   if (!readTextFile(settingsPath(), t)) return;
+  MetaOptions meta;
+  WatermarkOptions wm;
   size_t pos = 0;
   while (pos < t.size()) {
     size_t e = t.find('\n', pos);
@@ -97,12 +103,19 @@ static void loadSettings(Settings& s) {
     else if (k == "expQuality") s.expQuality = std::clamp(iv, 10, 100);
     else if (k == "expResize") s.expResize = iv;
     else if (k == "expLong") s.expLong = std::max(64, iv);
+    else if (k == "metaKeep") meta.keep = iv;
+    else if (k == "metaArtist") meta.artist = v.substr(0, 250);
+    else if (k == "metaCopyright") meta.copyright = v.substr(0, 250);
     else if (k == "tutorialDone") s.tutorialDone = iv;
     else if (k == "textPct") s.textPct = iv;
     else if (k == "updAuto") s.updAuto = iv != 0;
     else if (k == "updLast") s.updLast = atoll(v.c_str());
     else if (k == "updSkip") s.updSkip = v.substr(0, 20);
+    else if (k == "pasteGroups") s.pasteGroups = (unsigned)iv & COPY_ALL;
+    else setWatermarkSetting(k, v, wm);
   }
+  setMetaOptions(meta);
+  setWatermarkOptions(wm);
 }
 
 static void saveSettings(const Settings& s) {
@@ -112,8 +125,10 @@ static void saveSettings(const Settings& s) {
            s.textPct);
   std::string upd = "updAuto=" + std::to_string(s.updAuto ? 1 : 0) + "\nupdLast=" + std::to_string(s.updLast) +
                     "\nupdSkip=" + s.updSkip + "\n";
-  std::string last = s.lastDir.substr(0, s.lastDir.find_first_of("\r\n"));  // one line per setting
-  writeTextFile(settingsPath(), std::string(buf) + upd + "lastDir=" + last + "\n");
+  auto line = [](const std::string& v) { return v.substr(0, v.find_first_of("\r\n")) + "\n"; };  // one line per setting
+  MetaOptions m = metaOptions();
+  std::string meta = "metaKeep=" + std::to_string(m.keep) + "\nmetaArtist=" + line(m.artist) + "metaCopyright=" + line(m.copyright);
+  writeTextFile(settingsPath(), std::string(buf) + upd + meta + "pasteGroups=" + std::to_string(s.pasteGroups) + "\n" + watermarkSettings() + "lastDir=" + line(s.lastDir));
 }
 
 // ---------------------------------------------------------------- app state
@@ -146,7 +161,7 @@ struct ExportJob {
   std::vector<uint8_t> rgb;
   int w = 0, h = 0, quality = 92;
   bool png = false, ok = false;
-  std::string path, err;
+  std::string path, photo, err;  // photo: the original, for its camera information
   std::thread th;
   std::atomic<bool> done{false};
 };
@@ -345,6 +360,20 @@ struct App {
   HealStroke healPend;
   int editPage = 1;  // page the Edit tab returns to after Compose
   AutoBatch batch;   // auto edit many photos (worker thread + progress card)
+  ExportMany many;   // export / paste to many photos (worker threads + progress card)
+  // Copied settings (Ctrl+C), pasted on this or other photos
+  bool hasCopy = false;
+  EditParams copied;
+  std::string copiedFrom;
+  // Previous / next photo: the folder's photos, or the ones shown on the cull screen
+  std::vector<std::string> nav;
+  std::string navDir;
+  bool navCull = false;
+  int navAt = -1, navStep = 0;  // place in nav of the photo asked for last; direction of the last step
+  LoadJob pre;                  // the next photo in that direction, decoded ahead
+  unsigned long long preSize = 0;
+  long long preTime = 0;
+  Clock::time_point preSince;
   bool openMcp = false;  // "Connect AI" dialog (MCP client setup)
   AgentPanel agent;      // live card: which AI is connected, what it is doing, what changed
   double agentFlash = 0; // glfw time until which the canvas shows "edited by <agent>"
@@ -413,11 +442,76 @@ static void paramsReplaced(App& a) {
   saveSidecar(a);
 }
 
+static bool samePhoto(const std::string& x, const std::string& y);
+
+// Where this photo is among its neighbours. The list of the cull screen stays while the user moves
+// inside it; any other photo brings its own folder.
+static void navFind(App& a, const std::string& path) {
+  auto find = [&]() {
+    a.navAt = -1;
+    for (size_t i = 0; i < a.nav.size() && a.navAt < 0; i++)
+      if (samePhoto(a.nav[i], path)) a.navAt = (int)i;
+  };
+  find();
+  if (a.navAt >= 0 && a.navCull) return;
+  std::string dir = dirOf(path);
+  static Clock::time_point listed;
+  if (a.navAt >= 0 && dir == a.navDir && Clock::now() - listed < std::chrono::seconds(5)) return;
+  a.nav = networkOrDevicePath(path) ? std::vector<std::string>() : listImages(dir);
+  a.navDir = dir;
+  a.navCull = false;
+  listed = Clock::now();
+  find();
+}
+
+static void dropPreload(App& a) {
+  if (a.pre.active) return;  // still decoding: dropped when done
+  a.pre.img.release();
+  a.pre.path.clear();
+  a.pre.ok = false;
+}
+
+// Decodes the photo that is probably opened next, so stepping through a folder feels immediate.
+static void startPreload(App& a) {
+  int j = a.navAt + a.navStep;
+  if (a.navStep == 0 || a.pre.active || a.load.active || j < 0 || j >= (int)a.nav.size()) return;
+  if (a.pre.path == a.nav[j]) return;
+  dropPreload(a);
+  if (!fileInfo(a.nav[j], a.preSize, a.preTime)) return;
+  a.pre.path = a.nav[j];
+  a.pre.active = true;
+  a.pre.done = false;
+  int maxDim = a.R.maxTextureSize();
+  a.pre.th = std::thread([&L = a.pre, maxDim]() {
+    try {
+      L.ok = loadImage(L.path, maxDim, L.img, L.err);
+    } catch (const std::exception&) {
+      L.ok = false;
+    }
+    L.done = true;
+    glfwPostEmptyEvent();
+  });
+}
+
 static void openImage(App& a, const std::string& path) {
   if (path.empty()) return;
-  if (a.load.active || a.exp.stage == 1) {  // the export still reads this photo from the GPU
+  if (a.openNext != path || a.load.active) navFind(a, path);
+  if (a.load.active || a.exp.stage == 1 ||  // the export still reads this photo from the GPU
+      (a.pre.active && a.pre.path == path)) {  // already being decoded: opened as soon as it is
     a.openNext = path;
     return;
+  }
+  if (!a.pre.active && a.pre.ok && a.pre.path == path) {
+    unsigned long long size = 0;
+    long long time = 0;
+    if (fileInfo(path, size, time) && size == a.preSize && time == a.preTime) {
+      a.load.img = std::move(a.pre.img);
+      a.load.path = path;
+      a.load.active = a.load.ok = true;
+      a.load.done = true;
+      dropPreload(a);
+      return;
+    }
   }
   a.load.active = true;
   a.load.done = false;
@@ -447,7 +541,7 @@ static void startRecover(App& a);
 static void clearRecover(App& a);
 
 static void finishLoad(App& a) {
-  a.load.th.join();
+  if (a.load.th.joinable()) a.load.th.join();
   a.load.active = false;
   if (!a.load.ok) {
     showToast(a, std::string(tr(T_LoadFailed)) + ": " + fileName(a.load.path) + " (" + a.load.err + ")");
@@ -522,6 +616,7 @@ static void startExport(App& a, const std::string& out) {
   e.png = a.S.expPng != 0;
   e.quality = a.S.expQuality;
   e.path = out;
+  e.photo = a.path;
   e.err.clear();
   try {
     e.rgb.assign((size_t)e.w * e.h * 3, 0);
@@ -543,7 +638,7 @@ static void pumpExport(App& a) {
         e.stage = 2;
         e.th = std::thread([&e]() {
           try {
-            e.ok = writeImage(e.path, e.rgb.data(), e.w, e.h, e.png, e.quality, e.err);
+            e.ok = applyWatermark(e.rgb, e.w, e.h, e.err) && writeImage(e.path, e.rgb.data(), e.w, e.h, e.png, e.quality, e.err, e.photo);
           } catch (const std::exception& x) {
             e.ok = false;
             e.err = x.what();
@@ -573,6 +668,37 @@ static void doRedo(App& a) {
   a.params = a.hist.redo();
   paramsReplaced(a);
 }
+// Previous / next photo in the folder (or among the photos of the cull screen).
+static void navGo(App& a, int d) {
+  int j = a.navAt + d;
+  if (a.navAt < 0 || j < 0 || j >= (int)a.nav.size() || a.exp.stage == 1) return;
+  a.navStep = d;
+  openImage(a, a.nav[j]);
+}
+
+static void copyEdit(App& a) {
+  a.copied = a.params;
+  a.copiedFrom = fileName(a.path);
+  a.hasCopy = true;
+  showToast(a, tr(T_CopyDone));
+}
+
+static void pasteEdit(App& a) {
+  if (!a.hasCopy) {
+    showToast(a, tr(T_PasteEmpty));
+    return;
+  }
+  EditParams was = a.params;
+  copySettings(a.params, a.copied, a.S.pasteGroups);
+  if (sameParams(was, a.params)) return;
+  a.er.changed = true;
+  a.er.commit = T_PasteLabel;
+  a.er.extra = a.copiedFrom;
+  a.autoValid = a.styleValid = false;
+  storeCropUser(a);
+  if (anyLayer(a.params) && !a.seg.valid()) startSegmentation(a);
+}
+
 static void doOpenDialog(App& a) {
   std::string f = openImageDialog(glfwGetWin32Window(a.win), a.S.lastDir);
   if (!f.empty()) openImage(a, f);
@@ -612,20 +738,42 @@ static void sidecarChanged(App& a, const std::string& path, int label) {
   storeCropUser(a);
   a.autoValid = a.styleValid = false;
   a.keyValid = false;
+  if (anyLayer(p) && !a.seg.valid()) startSegmentation(a);
 }
 
 static CullHost cullHost(App& a) {
   CullHost h;
   h.hwnd = glfwGetWin32Window(a.win);
   h.scale = a.scale;
-  h.openInEditor = [&a](const std::string& path) {
+  h.openInEditor = [&a](const std::string& path, std::vector<std::string> list) {
     a.mode = 0;
+    a.nav = std::move(list);
+    a.navCull = true;
+    a.navStep = 0;
     openImage(a, path);
   };
+  h.exportMany = [&a](std::vector<std::string> paths) { a.many.open(std::move(paths)); };
   h.toast = [&a](const std::string& m) { showToast(a, m); };
   h.aiRenderer = [&a]() { return aiRenderer(a); };
   h.autoEdit = [&a](std::vector<std::string> paths) { a.batch.open(std::move(paths)); };
   h.edited = [&a](const std::string& path) { sidecarChanged(a, path, T_AiStyle); };
+  return h;
+}
+
+static ExportManyHost manyHost(App& a) {
+  ExportManyHost h;
+  h.hwnd = glfwGetWin32Window(a.win);
+  h.scale = a.scale;
+  h.renderer = [&a]() { return aiRenderer(a); };
+  h.toast = [&a](const std::string& m) { showToast(a, m); };
+  h.edited = [&a](const std::string& path) { sidecarChanged(a, path, T_PasteLabel); };
+  h.copied = a.hasCopy ? &a.copied : nullptr;
+  h.copiedFrom = a.copiedFrom;
+  h.pasteGroups = &a.S.pasteGroups;
+  h.png = &a.S.expPng;
+  h.quality = &a.S.expQuality;
+  h.resize = &a.S.expResize;
+  h.longEdge = &a.S.expLong;
   return h;
 }
 
@@ -721,7 +869,7 @@ static void agentFinished(App& a, const std::vector<AgentEvent>& fin) {
 static void drawBatchCard(App& a) {
   uiHint(tr(T_BatchCardHint));
   ImGui::Dummy(ImVec2(0, 2.f * a.scale));
-  ImGui::BeginDisabled(a.batch.busy());
+  ImGui::BeginDisabled(a.batch.busy() || a.many.busy());
   float w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
   if (ImGui::Button(trId(T_BatchPickFiles, "bfiles"), ImVec2(w, 0)))
     a.batch.open(openImagesDialog(glfwGetWin32Window(a.win), a.S.lastDir));
@@ -3856,7 +4004,36 @@ static void drawRail(App& a) {
   }
 }
 
+// Copy this photo's settings and paste them on others.
+static void drawCopyCard(App& a) {
+  float s = a.scale;
+  uiHint(tr(T_CopyHint));
+  ImGui::Dummy(ImVec2(0, 2.f * s));
+  float w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+  if (ImGui::Button(trId(T_CopyEdit, "copyedit"), ImVec2(w, 0))) copyEdit(a);
+  ImGui::SameLine();
+  ImGui::BeginDisabled(!a.hasCopy);
+  if (ImGui::Button(trId(T_PasteEdit, "pasteedit"), ImVec2(w, 0))) pasteEdit(a);
+  ImGui::EndDisabled();
+  if (a.hasCopy) {
+    char b[400];
+    snprintf(b, sizeof(b), tr(T_ExpPasteFrom), a.copiedFrom.c_str());
+    uiHint(b);
+  }
+  ImGui::Dummy(ImVec2(0, 2.f * s));
+  uiHint(tr(T_CopyWhat));
+  uiPasteGroups(a.S.pasteGroups, s);
+  ImGui::Dummy(ImVec2(0, 2.f * s));
+  ImGui::BeginDisabled(!a.hasCopy || a.many.busy() || a.batch.busy());
+  if (ImGui::Button(trId(T_PasteMany, "pastemany"), ImVec2(-FLT_MIN, 0)))
+    a.many.open(openImagesDialog(glfwGetWin32Window(a.win), a.S.lastDir), true);
+  ImGui::EndDisabled();
+}
+
 static void drawLooksPage(App& a) {
+  uiCardBegin("##copycard", tr(T_CopyCard), false);
+  drawCopyCard(a);
+  uiCardEnd();
   const Preset* hovered = nullptr;
   uiHint(tr(T_LooksHint));
   ImGui::Dummy(ImVec2(0, 2.f * a.scale));
@@ -4450,6 +4627,44 @@ static void drawCanvasOverlays(App& a, ImVec2 c0, ImVec2 sz) {
   for (const char* l : lb) tw += ImGui::CalcTextSize(l).x + 14.f * s;
   float th = ImGui::GetFrameHeight() + 6.f * s;
   ImVec2 bp(std::floor(c0.x + (sz.x - tw) * 0.5f), std::floor(c0.y + sz.y - th - 12.f * s));
+  if (a.navAt >= 0 && a.nav.size() > 1) {  // previous / next photo, left of the view bar
+    char nb[48];
+    snprintf(nb, sizeof(nb), "%d / %d", a.navAt + 1, (int)a.nav.size());
+    ImGui::PushFont(g_fontMono);
+    ImVec2 ns = ImGui::CalcTextSize(nb);
+    ImGui::PopFont();
+    float ab = th, nw = ab * 2 + ns.x + 12.f * s, gap = 10.f * s;
+    ImVec2 np(bp.x, bp.y - th - 8.f * s);  // above it when the window is narrow
+    if (tw + gap + nw < sz.x - 16.f * s) {
+      bp.x = std::floor(c0.x + (sz.x - tw - gap - nw) * 0.5f + nw + gap);
+      np = ImVec2(bp.x - gap - nw, bp.y);
+    } else {
+      np.x = std::floor(c0.x + (sz.x - nw) * 0.5f);
+    }
+    ImDrawList* ndl = ImGui::GetWindowDrawList();
+    ndl->AddRectFilled(np, ImVec2(np.x + nw, np.y + th), IM_COL32(24, 23, 21, 235), 2.f * s);
+    ndl->AddRect(np, ImVec2(np.x + nw, np.y + th), pal::kFrame, 2.f * s);
+    for (int i = 0; i < 2; i++) {
+      bool can = i ? a.navAt + 1 < (int)a.nav.size() : a.navAt > 0;
+      ImVec2 q(i ? np.x + nw - ab : np.x, np.y);
+      ImGui::SetCursorScreenPos(q);
+      ImGui::BeginDisabled(!can);
+      if (ImGui::InvisibleButton(i ? "##navnext" : "##navprev", ImVec2(ab, th))) navGo(a, i ? 1 : -1);
+      ImGui::EndDisabled();
+      bool hov = can && ImGui::IsItemHovered();
+      if (hov) {
+        ndl->AddRectFilled(q, ImVec2(q.x + ab, q.y + th), pal::kHover, 2.f * s);
+        ImGui::SetTooltip("%s", tr(i ? T_NavNext : T_NavPrev));
+      }
+      ImVec2 m(q.x + ab * 0.5f, q.y + th * 0.5f);
+      float r = 5.f * s, d = i ? 1.f : -1.f;
+      ndl->AddTriangleFilled(ImVec2(m.x - d * r * 0.6f, m.y - r), ImVec2(m.x - d * r * 0.6f, m.y + r), ImVec2(m.x + d * r * 0.8f, m.y),
+                             !can ? pal::kFrame : hov ? pal::kText : pal::kMuted);
+    }
+    ImGui::PushFont(g_fontMono);
+    ndl->AddText(ImVec2(np.x + (nw - ns.x) * 0.5f, np.y + (th - ns.y) * 0.5f), pal::kMuted, nb);
+    ImGui::PopFont();
+  }
   ImGui::SetCursorScreenPos(bp);
   ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(24, 23, 21, 235));
   ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 2.f * s);
@@ -4705,7 +4920,10 @@ static void drawPopups(App& a) {
     int w, h;
     outputDims(a, w, h);
     uiHint((std::string(tr(T_OutputSize)) + ": " + std::to_string(w) + " × " + std::to_string(h) + " px").c_str());
+    uiWatermark(glfwGetWin32Window(a.win), s);
     ImGui::Dummy(ImVec2(0, 6 * s));
+    uiMetaOptions(s);
+    ImGui::Dummy(ImVec2(0, 8 * s));
     float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
     if (ImGui::Button(trId(T_Cancel, "cancel"), ImVec2(bw, 0))) ImGui::CloseCurrentPopup();
     ImGui::SameLine();
@@ -4713,6 +4931,20 @@ static void drawPopups(App& a) {
       std::string def = dirOf(a.path) + "\\" + fileStem(a.path) + "_edit" + (a.S.expPng ? ".png" : ".jpg");
       std::string out = saveImageDialog(glfwGetWin32Window(a.win), def, a.S.expPng != 0);
       if (!out.empty()) startExport(a, out);
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::Dummy(ImVec2(0, 6 * s));
+    uiHint(tr(T_ExpManyHead));
+    ImGui::BeginDisabled(a.many.busy() || a.batch.busy());
+    std::vector<std::string> many;
+    if (ImGui::Button(trId(T_ExpManyPick, "manypick"), ImVec2(bw, 0))) many = openImagesDialog(glfwGetWin32Window(a.win), a.S.lastDir);
+    ImGui::SameLine();
+    char mb[120];
+    snprintf(mb, sizeof(mb), tr(T_ExpManyFolder), (int)a.nav.size());
+    if (!a.navCull && !a.nav.empty() && ImGui::Button((std::string(mb) + "###manyhere").c_str(), ImVec2(bw, 0))) many = a.nav;
+    ImGui::EndDisabled();
+    if (!many.empty()) {
+      a.many.open(std::move(many));
       ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();
@@ -4803,6 +5035,18 @@ static void handleShortcuts(App& a) {
     }
   }
   if (ctrl && (ImGui::IsKeyPressed(ImGuiKey_Y) || (io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Z)))) doRedo(a);
+  if (ctrl && !ImGui::IsAnyItemActive()) {
+    if (ImGui::IsKeyPressed(ImGuiKey_C, false)) copyEdit(a);
+    if (ImGui::IsKeyPressed(ImGuiKey_V, false)) pasteEdit(a);
+  }
+  if (!ctrl && !io.KeyAlt && !a.cropMode && !ImGui::IsAnyItemActive()) {  // the arrows step through the photos
+    const ImGuiID owner = ImHashStr("photo step");
+    const ImGuiKey keys[2] = {ImGuiKey_LeftArrow, ImGuiKey_RightArrow};
+    for (int i = 0; i < 2; i++) {
+      ImGui::SetKeyOwner(keys[i], owner);  // not for moving the keyboard focus
+      if (ImGui::IsKeyPressed(keys[i], ImGuiInputFlags_Repeat, owner)) navGo(a, i ? 1 : -1);
+    }
+  }
   if (!ctrl && ImGui::IsKeyPressed(ImGuiKey_Backslash, false)) {
     a.showBefore = !a.showBefore;
     a.split = false;
@@ -4984,7 +5228,7 @@ static void buildUI(App& a) {
     uh.scale = s;
     uh.autoCheck = &a.S.updAuto;
     uh.skip = &a.S.updSkip;
-    uh.canRestart = a.exp.stage == 0 && !a.batch.busy() && !a.load.active && !a.gen.active && !a.cull.saving() && !a.styles.creating();
+    uh.canRestart = a.exp.stage == 0 && !a.batch.busy() && !a.many.busy() && !a.load.active && !a.gen.active && !a.cull.saving() && !a.styles.creating();
     uh.restart = [&a]() {  // the new program starts once this one has saved everything (see main)
       a.restartAfter = true;
       glfwSetWindowShouldClose(a.win, 1);
@@ -4994,11 +5238,13 @@ static void buildUI(App& a) {
   {
     BatchHost bh = batchHost(a);
     a.batch.draw(bh);
+    ExportManyHost mh = manyHost(a);
+    a.many.draw(mh);
   }
   {
     AgentHost ah;
     ah.scale = s;
-    ah.bottomGap = a.batch.busy() ? 118.f * s : 0.f;
+    ah.bottomGap = a.batch.busy() ? 118.f * s : a.many.showing() ? 170.f * s : 0.f;
     ah.openPath = a.hasImage ? a.path : std::string();
     ah.openPhoto = [&a](const std::string& p) {
       if (networkOrDevicePath(p)) return;  // the name comes from another program
@@ -5227,7 +5473,7 @@ static int runHeadless(const std::vector<std::string>& args) {
     while (!R.exportStep(rgb.data())) {}
     double renderMs = ms(te);
     size_t peak = processPrivateBytes();
-    if (!writeImage(args[4], rgb.data(), w, h, endsWithI(args[4], ".png"), quality, err)) {
+    if (!writeImage(args[4], rgb.data(), w, h, endsWithI(args[4], ".png"), quality, err, args[2])) {
       fprintf(stderr, "write failed: %s\n", err.c_str());
       return 7;
     }
@@ -5238,6 +5484,68 @@ static int runHeadless(const std::vector<std::string>& args) {
   glfwDestroyWindow(win);
   glfwTerminate();
   return 0;
+}
+
+// CircleRoom.exe --export-many <folder> <out folder> [--long N] [--quality Q] [--paste params.pedit]
+// [--watermark "text"] [--undo 1]: every photo of a folder with its own edits, the way the app does it.
+// --undo 1 takes the paste back afterwards, as the button on the card does.
+static int runExportMany(const std::vector<std::string>& args) {
+  attachParentConsole();
+  if (args.size() < 4) {
+    fprintf(stderr, "usage: --export-many folder outFolder [--long N] [--quality Q] [--paste params] [--watermark text]\n");
+    return 2;
+  }
+  ExportManyOptions o;
+  o.outDir = args[3];
+  bool undo = false;
+  WatermarkOptions wm = watermarkOptions();
+  wm.on = false;
+  for (size_t i = 4; i + 1 < args.size(); i += 2) {
+    if (args[i] == "--long") o.longEdge = cliInt(args[i + 1], 0, 65535);
+    if (args[i] == "--quality") o.quality = cliInt(args[i + 1], 1, 100);
+    if (args[i] == "--undo") undo = args[i + 1] == "1";
+    if (args[i] == "--watermark") {
+      wm.on = true;
+      wm.kind = WM_TEXT;
+      wm.text = args[i + 1];
+    }
+    if (args[i] == "--paste") {
+      std::string t;
+      if (!readTextFile(args[i + 1], t)) return 6;
+      deserializeParams(t, o.copied, true);
+      o.paste = true;
+    }
+  }
+  setWatermarkOptions(wm);
+  if (!ensureDir(o.outDir) || !glfwInit()) return 3;
+  std::string err;
+  GLFWwindow* win = createWindow(64, 64, false, err);
+  Renderer R;
+  if (!win || !R.init(err)) return 3;
+  ExportManyHost h;
+  h.renderer = [&R]() { return &R; };
+  h.toast = [](const std::string&) {};
+  ExportMany job;
+  auto t0 = Clock::now();
+  job.start(listImages(args[2]), o);
+  size_t peak = 0;
+  double slowest = 0;  // longest time the app's window would not have answered
+  while (job.busy()) {
+    auto t1 = Clock::now();
+    job.pump(h);
+    slowest = std::max(slowest, std::chrono::duration<double, std::milli>(Clock::now() - t1).count());
+    peak = std::max(peak, processPrivateBytes());
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  double sec = std::chrono::duration<double>(Clock::now() - t0).count();
+  printf("exported %d, pasted %d, failed %d in %.1f s (%.2f photos/s), longest step %.0f ms, peak RAM %.0f MB\n", job.exported(),
+         job.pasted(), job.failed(), sec, job.exported() / std::max(0.001, sec), slowest, peak / 1048576.0);
+  if (!job.error().empty()) fprintf(stderr, "%s\n", job.error().c_str());
+  if (undo) job.undoPaste(h);
+  R.shutdown();
+  glfwDestroyWindow(win);
+  glfwTerminate();
+  return job.failed() ? 7 : 0;
 }
 
 // CircleRoom.exe --ai-tokcheck <tests.txt>: compares C++ tokenizers with reference ids (tab separated)
@@ -5395,7 +5703,7 @@ static int runAiRecover(const std::vector<std::string>& args) {
   std::vector<uint8_t> rgb((size_t)g.outW * g.outH * 3);
   full.exportBegin(p, g.outW, g.outH);
   while (!full.exportStep(rgb.data())) {}
-  if (!writeImage(args[3], rgb.data(), g.outW, g.outH, endsWithI(args[3], ".png"), 92, err)) return 7;
+  if (!writeImage(args[3], rgb.data(), g.outW, g.outH, endsWithI(args[3], ".png"), 92, err, args[2])) return 7;
   full.shutdown();
   glfwDestroyWindow(win);
   glfwTerminate();
@@ -5464,7 +5772,7 @@ static int runAiAuto(const std::vector<std::string>& args) {
   std::vector<uint8_t> rgb((size_t)g.outW * g.outH * 3);
   full.exportBegin(res.params, g.outW, g.outH);
   while (!full.exportStep(rgb.data())) {}
-  if (!writeImage(args[3], rgb.data(), g.outW, g.outH, endsWithI(args[3], ".png"), 92, err)) return 7;
+  if (!writeImage(args[3], rgb.data(), g.outW, g.outH, endsWithI(args[3], ".png"), 92, err, args[2])) return 7;
   small.shutdown();
   full.shutdown();
   glfwDestroyWindow(win);
@@ -5592,7 +5900,7 @@ static int runAiStyle(const std::vector<std::string>& args) {
   std::vector<uint8_t> rgb((size_t)g.outW * g.outH * 3);
   full.exportBegin(p, g.outW, g.outH);
   while (!full.exportStep(rgb.data())) {}
-  if (!writeImage(args[4], rgb.data(), g.outW, g.outH, endsWithI(args[4], ".png"), 92, err)) return 7;
+  if (!writeImage(args[4], rgb.data(), g.outW, g.outH, endsWithI(args[4], ".png"), 92, err, args[3])) return 7;
   small.shutdown();
   full.shutdown();
   glfwDestroyWindow(win);
@@ -5604,17 +5912,20 @@ static int runAiStyle(const std::vector<std::string>& args) {
 static int runAiRank(const std::vector<std::string>& args) {
   attachParentConsole();
   if (args.size() < 3) {
-    fprintf(stderr, "usage: --ai-rank folder [--top N] [--refs dir] [--cpu]\n");
+    fprintf(stderr, "usage: --ai-rank folder [--top N] [--refs dir] [--gpu] [--all] [--sports] [--keep K]\n");
     return 2;
   }
   int top = 10;
   std::string refsDir;
-  bool gpu = false, dedupe = true;
+  bool gpu = false, dedupe = true, sports = false;
+  int keep = 1;
   for (size_t i = 3; i < args.size(); i++) {
     if (args[i] == "--top" && i + 1 < args.size()) top = atoi(args[++i].c_str());
     else if (args[i] == "--refs" && i + 1 < args.size()) refsDir = args[++i];
     else if (args[i] == "--gpu") gpu = true;
     else if (args[i] == "--all") dedupe = false;
+    else if (args[i] == "--sports") sports = true;
+    else if (args[i] == "--keep" && i + 1 < args.size()) keep = cliInt(args[++i], 1, 100);
   }
   auto ms = [](Clock::time_point a) { return std::chrono::duration<double, std::milli>(Clock::now() - a).count(); };
   size_t peak = 0;
@@ -5627,7 +5938,7 @@ static int runAiRank(const std::vector<std::string>& args) {
   };
   auto t0 = Clock::now();
   ai::Analyzer an;
-  an.startFolder(args[2], gpu);
+  an.startFolder(args[2], gpu, sports);
   runJob(an);
   std::vector<ai::PhotoInfo> photos = an.takeResults();
   printf("analysed %d new / %zu photos in %.0f ms on %s, peak RAM %.0f MB, RAM after %.0f MB\n", an.total(),
@@ -5640,8 +5951,10 @@ static int runAiRank(const std::vector<std::string>& args) {
     refs = ar.takeResults();
     printf("references: %zu\n", refs.size());
   }
-  std::vector<int> groups = ai::groupDuplicates(photos);
+  std::vector<int> groups = sports ? ai::groupRunners(photos) : ai::groupDuplicates(photos);
   ai::RankSettings rs;
+  rs.sports = sports;
+  rs.keep = keep;
   rs.refMode = !refs.empty();
   rs.dedupe = dedupe;
   std::vector<ai::RankEntry> ranked = ai::rankPhotos(photos, groups, refs, rs);
@@ -5650,9 +5963,9 @@ static int runAiRank(const std::vector<std::string>& args) {
     const ai::RankEntry& e = ranked[i];
     const ai::PhotoInfo& p = photos[e.idx];
     printf("%-4d %-34.34s %6.1f %5.2f %5.2f %5.2f %5.2f %4d  g=%d clipHi=%.3f sharp=%.2f aes=%.2f comp=%.2f thirds=%.2f tilt=%.1f(%.2f) "
-           "faces=%d eyes=%.2f reasons=%x\n",
+           "faces=%d eyes=%.2f reasons=%x people=%d\n",
            i + 1, fileName(p.path).c_str(), e.score, e.tech, e.aes, e.comp, e.sim, e.groupSize, e.group, p.feat.clipHi, p.feat.sharp, p.aesthetic,
-           p.prompts[ai::P_COMPOSITION], p.feat.thirds, p.feat.tilt, p.feat.tiltConf, p.faces, p.eyesOpen, e.reasons);
+           p.prompts[ai::P_COMPOSITION], p.feat.thirds, p.feat.tilt, p.feat.tiltConf, p.faces, p.eyesOpen, e.reasons, p.persons);
   }
   return 0;
 }
@@ -5670,6 +5983,10 @@ int main(int, char**) {
 }
 
 static int run(const std::vector<std::string>& args) {
+  {  // every mode exports with the credits and information choice from the app's settings
+    Settings s;
+    loadSettings(s);
+  }
   if (args.size() >= 2 && args[1] == "--ai-rank") return runAiRank(args);
   if (args.size() >= 2 && args[1] == "--ai-style") return runAiStyle(args);
   if (args.size() >= 2 && args[1] == "--make-style") return runMakeStyle(args);
@@ -5702,6 +6019,7 @@ static int run(const std::vector<std::string>& args) {
     return 0;
   }
   if (args.size() >= 2 && (args[1] == "--export" || args[1] == "--bench")) return runHeadless(args);
+  if (args.size() >= 2 && args[1] == "--export-many") return runExportMany(args);
 
   App a;
   g_app = &a;
@@ -5758,6 +6076,20 @@ static int run(const std::vector<std::string>& args) {
   ImGui_ImplGlfw_InitForOpenGL(a.win, true);
   ImGui_ImplOpenGL3_Init("#version 330");
   loadPresets(a);
+  setWatermarkPreview([&a](int maxDim, std::vector<uint8_t>& rgb, int& w, int& h) {
+    if (!a.hasImage) return false;
+    Geometry g = computeGeometry(a.params, a.R.srcW(), a.R.srcH(), a.R.orientation(), false);
+    float k = std::min(1.f, (float)maxDim / std::max(g.outW, g.outH));
+    w = std::max(1, (int)(g.outW * k));
+    h = std::max(1, (int)(g.outH * k));
+    std::vector<uint8_t> rgba;
+    a.R.renderSmall(a.params, w, h, rgba);
+    if (rgba.size() < (size_t)w * h * 4) return false;
+    rgb.resize((size_t)w * h * 3);
+    for (size_t i = 0; i < (size_t)w * h; i++)
+      for (int c = 0; c < 3; c++) rgb[i * 3 + c] = rgba[i * 4 + c];
+    return true;
+  });
   a.styles.reload();
   a.agent.watch.start([]() { glfwPostEmptyEvent(); });  // AI agents working over MCP
   Updater::cleanupOld();  // files replaced by the last update
@@ -5772,12 +6104,15 @@ static int run(const std::vector<std::string>& args) {
   // Developer check of the UI without screen access: --ui-shot <out.png> <photo> <view> opens the
   // photo, shows a view (ai | gen | gen-demo), renders a while, saves the window as PNG and closes.
   // gen-demo shows the AI card as connected with a fake key that is never saved or sent.
+  // View "keys:RRCLV" types instead: R L = arrows, C V Z = with Ctrl, one after the other once the
+  // photo is there; r l do not wait for it. Says how long each photo took to appear.
   std::string shotOut, shotView;
   int shotFrames = -1;
   for (size_t i = 1; i + 3 < args.size(); i++)
     if (args[i] == "--ui-shot") {
       shotOut = args[i + 1];
       shotView = args[i + 3];
+      attachParentConsole();
       openImage(a, args[i + 2]);
       shotFrames = 0;
       break;
@@ -5796,20 +6131,34 @@ static int run(const std::vector<std::string>& args) {
   int framesLeft = 3;
   while (!glfwWindowShouldClose(a.win)) {
     bool busy = a.load.active || a.exp.stage != 0 || (!a.toast.empty() && Clock::now() < a.toastUntil) ||
-                a.cull.busy() || a.styles.creating() || a.segJob.active || a.recJob.active || a.batch.busy() || a.gen.active || a.orList.active || a.orCheck.active ||
+                a.cull.busy() || a.styles.creating() || a.segJob.active || a.recJob.active || a.batch.busy() || a.many.busy() || a.gen.active || a.orList.active || a.orCheck.active ||
                 a.agent.animating() || glfwGetTime() < a.agentFlash || a.upd.working();
     if (framesLeft > 0) glfwPollEvents();
     else if (busy) glfwWaitEventsTimeout(0.05);
+    else if (!a.pre.path.empty()) glfwWaitEventsTimeout(5.);  // idle, but a decoded photo is waiting to be let go
     else glfwWaitEvents();  // idle: no CPU/GPU use until something happens
     if (framesLeft <= 0) framesLeft = 3;
     framesLeft--;
     a.er = EditResult();  // last frame's is already saved; see commitEdit
 
     if (a.load.active && a.load.done && a.exp.stage != 1) finishLoad(a);
-    if (!a.openNext.empty() && !a.load.active && a.exp.stage != 1) {
+    if (a.pre.active && a.pre.done) {
+      a.pre.th.join();
+      a.pre.active = false;
+      a.preSince = Clock::now();
+      if (!a.pre.ok) a.pre.img.release();  // its path stays, so it is not tried again and again
+    }
+    if (!a.openNext.empty() && !a.load.active && a.exp.stage != 1 && !(a.pre.active && a.pre.path == a.openNext)) {
       std::string next;
       next.swap(a.openNext);
       openImage(a, next);
+    } else if (a.hasImage && !a.load.active && a.exp.stage == 0 && a.mode == 0 && a.navStep != 0) {
+      startPreload(a);
+    }
+    if (!a.pre.path.empty() && !a.pre.active && Clock::now() - a.preSince > std::chrono::seconds(60)) {
+      dropPreload(a);  // the user stayed on this photo: give the memory back
+      a.navStep = 0;
+      trimWorkingSet();
     }
     a.upd.poll();
     {
@@ -5867,6 +6216,8 @@ static int run(const std::vector<std::string>& args) {
       a.cull.pump(host, a.styles);
       BatchHost bh = batchHost(a);
       a.batch.pump(bh);
+      ExportManyHost mh = manyHost(a);
+      a.many.pump(mh);
       std::string serr;
       if (a.styles.pump(serr))
         showToast(a, std::string(tr(T_Saved)) + ": " +
@@ -5889,6 +6240,36 @@ static int run(const std::vector<std::string>& args) {
       framesLeft = std::max(framesLeft, 1);
       if (a.hasImage && !a.load.active && shotFrames++ == 0) {
         if (shotView == "ai") setPage(a, PG_AI);
+        if (shotView == "export") a.openExport = true;
+        if (shotView == "cull" || shotView == "cull-sports") {  // the photo's folder on the cull screen
+          a.mode = 1;
+          a.cull.setSports(shotView == "cull-sports");
+          a.cull.onDrop({dirOf(a.path)});
+        }
+        if (shotView == "looks") {
+          setPage(a, PG_LOOKS);
+          a.copied = a.params;
+          a.copiedFrom = fileName(a.path);
+          a.hasCopy = true;
+        }
+        if (shotView == "many" || shotView == "many-files") {
+          a.copied = a.params;
+          a.copiedFrom = fileName(a.path);
+          a.hasCopy = true;
+          a.many.open(a.nav, shotView == "many");
+        }
+        if (shotView == "many-go") {  // really runs: exports the folder with this photo's settings
+          ExportManyOptions o;
+          o.paste = true;
+          o.copied = a.params;
+          o.longEdge = 2048;
+          o.outDir = dirOf(a.path) + "\\export";
+          if (ensureDir(o.outDir)) a.many.start(a.nav, o);
+        }
+        if (shotView == "watermark") {
+          a.openExport = true;
+          openWatermarkWindow();
+        }
         if (shotView.rfind("gen", 0) == 0) {
           setPage(a, PG_LAYERS);
           a.layerTool = 6;
@@ -5904,6 +6285,34 @@ static int run(const std::vector<std::string>& args) {
           a.orInfo.usage = 1.25;
         }
       }
+    }
+    if (a.many.busy() || (a.mode == 1 && a.cull.analysing())) shotFrames = std::min(shotFrames, 2);
+    if (shotFrames >= 0 && shotView.rfind("keys:", 0) == 0) {
+      static size_t at = 5;
+      static int hold = 0;
+      static std::string shown;
+      static Clock::time_point pressed;
+      if (a.path != shown && !a.load.active) {
+        if (!shown.empty())
+          printf("%s after %.0f ms\n", fileName(a.path).c_str(), std::chrono::duration<double, std::milli>(Clock::now() - pressed).count());
+        shown = a.path;
+      }
+      bool wait = at < shotView.size() && isupper((unsigned char)shotView[at]) && (a.load.active || !a.openNext.empty());
+      if (at < shotView.size() && a.hasImage && !(hold == 0 && wait)) {
+        char k = (char)toupper((unsigned char)shotView[at]);
+        ImGuiKey key = k == 'R' ? ImGuiKey_RightArrow : k == 'L' ? ImGuiKey_LeftArrow : k == 'C' ? ImGuiKey_C : k == 'V' ? ImGuiKey_V : ImGuiKey_Z;
+        bool ctrl = k != 'R' && k != 'L';
+        if (hold == 0) {
+          pressed = Clock::now();
+          if (ctrl) io.AddKeyEvent(ImGuiMod_Ctrl, true);
+          io.AddKeyEvent(key, true);
+        } else if (hold == 3) {
+          io.AddKeyEvent(key, false);
+          if (ctrl) io.AddKeyEvent(ImGuiMod_Ctrl, false);
+        }
+        if (++hold == (islower((unsigned char)shotView[at]) ? 5 : 40)) hold = 0, at++;
+      }
+      if (at < shotView.size()) shotFrames = std::min(shotFrames, 2);  // the picture comes after the last key
     }
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplGlfw_NewFrame();
@@ -5931,7 +6340,8 @@ static int run(const std::vector<std::string>& args) {
   }
 
   g_layerWake = nullptr;
-  if (a.load.active) a.load.th.join();
+  if (a.load.th.joinable()) a.load.th.join();
+  if (a.pre.th.joinable()) a.pre.th.join();
   if (a.segJob.th.joinable()) a.segJob.th.join();
   if (a.gen.active || a.orList.active || a.orCheck.active) orouter::cancelAll();  // closes open requests: no wait on the network
   if (a.gen.th.joinable()) a.gen.th.join();
@@ -5939,6 +6349,7 @@ static int run(const std::vector<std::string>& args) {
   if (a.orCheck.th.joinable()) a.orCheck.th.join();
   if (a.recJob.th.joinable()) a.recJob.th.join();
   a.batch.shutdown();
+  a.many.shutdown();
   a.agent.watch.stop();
   a.upd.shutdown();
   a.cull.shutdown();
@@ -5949,7 +6360,8 @@ static int run(const std::vector<std::string>& args) {
   if (a.exp.th.joinable()) a.exp.th.join();
   if (a.exp.stage == 1) {  // closed during an export: finish it instead of leaving no file
     while (!a.R.exportStep(a.exp.rgb.data())) {}
-    writeImage(a.exp.path, a.exp.rgb.data(), a.exp.w, a.exp.h, a.exp.png, a.exp.quality, a.exp.err);
+    if (applyWatermark(a.exp.rgb, a.exp.w, a.exp.h, a.exp.err))
+      writeImage(a.exp.path, a.exp.rgb.data(), a.exp.w, a.exp.h, a.exp.png, a.exp.quality, a.exp.err, a.exp.photo);
   }
   if (a.agentPending) {  // an agent's edit still waiting for its turn
     a.agentPending = false;
