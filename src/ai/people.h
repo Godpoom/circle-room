@@ -11,7 +11,7 @@ struct SmallImage;
 struct Face;
 struct PhotoInfo;
 
-constexpr int kMaxPeople = 4;   // the largest ones are kept
+constexpr int kMaxPeople = 8;   // as many as the face detector reports
 constexpr int kLookBins = 15;   // 12 hues + dark, grey, light
 constexpr int kLookParts = 3;   // head, top, legs
 struct Person {
@@ -20,12 +20,13 @@ struct Person {
   uint8_t look[kLookParts][kLookBins] = {};  // share of each colour, 0..255; all 0 = outside the picture
 };
 
-// People big enough to be a subject; total counts all of them, out holds the largest.
-void describePeople(const SmallImage& img, const std::vector<Face>& faces, std::vector<Person>& out, int& total);
+// People big enough to be a subject, largest first.
+void describePeople(const SmallImage& img, const std::vector<Face>& faces, std::vector<Person>& out);
 bool samePerson(const Person& a, const Person& b, float seconds);
 
 // Bursts of the same people: a group id per photo. When in doubt photos stay apart, because one
-// photo too many costs a glance and a runner without a photo is lost.
+// photo too many costs a glance and a runner without a photo is lost. In every group the photo with
+// the most people shows everyone who is in the others (rankPhotos keeps that one).
 std::vector<int> groupRunners(const std::vector<PhotoInfo>& photos);
 
 }  // namespace ai

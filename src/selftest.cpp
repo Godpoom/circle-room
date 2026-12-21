@@ -1083,8 +1083,7 @@ ai::Person dressed(ai::SmallImage& im, float cx, float y, float h, const int top
   box(cx - h, y + 1.2f * h, cx + h, y + 3.6f * h, top);
   box(cx - h, y + 3.6f * h, cx + h, y + 5.8f * h, legs);
   std::vector<ai::Person> p;
-  int n = 0;
-  ai::describePeople(im, {{cx - h * 0.4f, y, h * 0.8f, h, 0.9f}}, p, n);
+  ai::describePeople(im, {{cx - h * 0.4f, y, h * 0.8f, h, 0.9f}}, p);
   return p.empty() ? ai::Person() : p[0];
 }
 
@@ -1130,6 +1129,23 @@ void testRunners() {
   check(g[0] == g[1] && g[1] == g[2] && g[3] == g[4] && g[5] == g[6], "photos of one pass stay together");
   std::set<int> ids(g.begin(), g.end());
   check(ids.size() == 6 && g[0] != g[3] && g[4] != g[5] && g[6] != g[7] && g[2] != g[8], "different people are never put together");
+  {  // someone far behind is found in one photo and missed in the next
+    std::vector<ai::PhotoInfo> keep;
+    keep.swap(ph);
+    ai::Person behind = person(white, navy, 36.f), beside = person(white, navy, 55.f);
+    shoot(500, {a}), shoot(500, {a, behind}), shoot(501, {a});  // 0 1 2
+    shoot(700, {a}), shoot(700, {a, beside});                   // 3 4
+    shoot(900, {a, behind}), shoot(900, {behind});              // 5 6
+    ph[0].aesthetic = ph[2].aesthetic = 9.f;                    // the better photos lack the one behind
+    std::vector<int> h = ai::groupRunners(ph);
+    ai::RankSettings r;
+    r.sports = true;
+    bool shown = false;
+    for (const auto& e : ai::rankPhotos(ph, h, {}, r)) shown |= e.idx == 1;
+    check(h[0] == h[1] && h[1] == h[2] && shown, "a runner far behind does not split a burst, and stays in the photo that is kept");
+    check(h[3] != h[4] && h[5] != h[6], "a runner alongside, or on their own next, gets their own photo");
+    ph.swap(keep);
+  }
   std::vector<int> old = ai::groupDuplicates(ph);
   check(old[0] == old[3], "(the general grouping does put them together: the reason for this mode)");
   ai::RankSettings rs;

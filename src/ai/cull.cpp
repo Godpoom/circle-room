@@ -60,7 +60,8 @@ static void modelStage(std::vector<Prepared*>& batch, AnalyzeModels& m) {
     std::vector<Face> faces;
     std::string err;
     if (!m.face.detect(p.img, faces, err)) continue;
-    describePeople(p.img, faces, p.out.people, p.out.persons);
+    describePeople(p.img, faces, p.out.people);
+    p.out.persons = (int)p.out.people.size();
     float area = (float)p.img.w * p.img.h;
     std::sort(faces.begin(), faces.end(), [](const Face& a, const Face& b) { return a.w * a.h > b.w * b.h; });
     int kept = 0;
@@ -464,6 +465,10 @@ std::vector<RankEntry> rankPhotos(const std::vector<PhotoInfo>& photos, const st
   }
   for (auto& [g, m] : members) {
     std::stable_sort(m.begin(), m.end(), [&](int a, int b) { return all[a].score > all[b].score; });
+    if (s.sports) {  // first the one that shows everyone; the others by score
+      auto lead = std::max_element(m.begin(), m.end(), [&](int a, int b) { return photos[a].persons < photos[b].persons; });
+      std::rotate(m.begin(), lead, lead + 1);
+    }
     for (size_t k = 0; k < m.size(); k++) {
       all[m[k]].groupSize = (int)m.size();
       all[m[k]].groupBest = (int)k < std::max(1, s.keep);

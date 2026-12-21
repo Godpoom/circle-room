@@ -40,9 +40,8 @@ static void lookOf(const SmallImage& im, float x0, float y0, float x1, float y1,
   for (int k = 0; k < kLookBins; k++) out[k] = (uint8_t)std::lround(255.f * h[k] / sum);
 }
 
-void describePeople(const SmallImage& im, const std::vector<Face>& faces, std::vector<Person>& out, int& total) {
+void describePeople(const SmallImage& im, const std::vector<Face>& faces, std::vector<Person>& out) {
   out.clear();
-  total = 0;
   float L = (float)std::max(im.w, im.h);
   std::vector<Face> f;
   for (const Face& a : faces)
@@ -50,8 +49,7 @@ void describePeople(const SmallImage& im, const std::vector<Face>& faces, std::v
   std::sort(f.begin(), f.end(), [](const Face& a, const Face& b) { return a.h > b.h; });
   for (const Face& a : f) {
     if (a.h < 0.5f * f[0].h) break;  // people far behind are not what this photo is about
-    total++;
-    if ((int)out.size() >= kMaxPeople) continue;
+    if ((int)out.size() >= kMaxPeople) break;
     Person p;
     float cx = a.x + a.w * 0.5f;
     p.x = cx / L;
@@ -94,21 +92,27 @@ static float cosine(const PhotoInfo& a, const PhotoInfo& b) {
   return s;
 }
 
-// The same people in both, one for one.
+// The same people in both (a is the earlier photo). One of them may show more: a face far behind is
+// found in one photo and missed in the next, and statues and posters pass for faces now and then. But
+// everyone in the photo with fewer must be in the other, and whoever is extra must be well behind.
 static bool samePeople(const PhotoInfo& a, const PhotoInfo& b, float seconds) {
-  if (a.persons != b.persons || a.people.size() != b.people.size()) return false;
+  if (a.people.size() >= kMaxPeople || b.people.size() >= kMaxPeople) return false;  // a crowd: more than we can tell
+  const bool aFewer = a.people.size() <= b.people.size();
+  const std::vector<Person>&few = aFewer ? a.people : b.people, &many = aFewer ? b.people : a.people;
   bool used[kMaxPeople] = {};
-  for (const Person& p : a.people) {
+  for (const Person& p : few) {
     int hit = -1;
     float best = 1e9f;
-    for (size_t j = 0; j < b.people.size(); j++) {
-      if (used[j] || !samePerson(p, b.people[j], seconds)) continue;
-      float d = std::fabs(p.x - b.people[j].x) + std::fabs(p.size - b.people[j].size);
+    for (size_t j = 0; j < many.size(); j++) {
+      if (used[j] || !(aFewer ? samePerson(p, many[j], seconds) : samePerson(many[j], p, seconds))) continue;
+      float d = std::fabs(p.x - many[j].x) + std::fabs(p.size - many[j].size);
       if (d < best) best = d, hit = (int)j;
     }
     if (hit < 0) return false;
     used[hit] = true;
   }
+  for (size_t j = 0; j < many.size(); j++)
+    if (!used[j] && many[j].size > 0.75f * many[0].size) return false;
   return true;
 }
 
@@ -123,6 +127,7 @@ std::vector<int> groupRunners(const std::vector<PhotoInfo>& photos) {
   });
   struct Burst {
     int id, first, last;
+    int most;  // the photo with the most people: shows everyone of this burst
   };
   std::vector<Burst> open;  // several at once: two photographers' photos in one folder
   for (int i : order) {
@@ -134,25 +139,27 @@ std::vector<int> groupRunners(const std::vector<PhotoInfo>& photos) {
                open.end());
     int hit = -1;
     for (int k = (int)open.size() - 1; k >= 0 && hit < 0; k--) {
-      const PhotoInfo &q = photos[open[k].last], &f = photos[open[k].first];
+      const PhotoInfo &q = photos[open[k].last], &all = photos[open[k].most];
       float dt = (float)(p.shot - q.shot);
       bool timed = p.shot && q.shot, ai = p.hasAi && q.hasAi;
       if (!ai) continue;
       float c = cosine(p, q);
       if (p.persons > 0) {
-        // Against the last photo and the first one, so small steps never add up to someone else.
-        if (c > (timed ? 0.80f : 0.95f) && samePeople(q, p, timed ? dt : 0.f) &&
-            (open[k].first == open[k].last || samePeople(f, p, 3.f)))
+        // Against the last photo, and the one that shows everyone, so small steps never add up to
+        // someone else and nobody is only in a photo that is dropped.
+        if (c > (timed ? 0.80f : 0.95f) && q.persons > 0 && samePeople(q, p, timed ? dt : 0.f) &&
+            (open[k].most == open[k].last || samePeople(all, p, 3.f)))
           hit = k;
       } else if (timed && dt <= 1 && p.persons == 0 && q.persons == 0 && c > 0.985f) {
         hit = k;  // nobody's face to go by (turned away, or no people): only all but identical photos
       }
     }
     if (hit < 0) {
-      open.push_back({i, i, i});
+      open.push_back({i, i, i, i});
     } else {
       group[i] = open[hit].id;
       open[hit].last = i;
+      if (p.persons > photos[open[hit].most].persons) open[hit].most = i;
     }
   }
   return group;

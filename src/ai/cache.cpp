@@ -233,6 +233,7 @@ bool loadCache(const std::string& folder, std::vector<PhotoInfo>& out, CacheStat
       one.raw(q.look, sizeof(q.look));
       p.people.push_back(q);
     }
+    if (p.persons != (int)p.people.size()) p.persons = -1, p.people.clear();  // look again when it matters
     if (!one.ok || !plainName(name) || !plausible(p)) continue;
     auto it = at.find(name);
     if (it != at.end()) {
